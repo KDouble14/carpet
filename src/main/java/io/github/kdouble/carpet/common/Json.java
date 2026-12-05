@@ -2,8 +2,10 @@ package io.github.kdouble.carpet.common;
 
 import java.util.List;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * 项目内唯一的 JSON 入口。Jackson 3（tools.jackson）是 Spring Boot 4 的默认库，
@@ -32,5 +34,21 @@ public final class Json {
   public static List<String> readStringList(String json) {
     if (json == null || json.isBlank()) return List.of();
     return MAPPER.readValue(json, MAPPER.getTypeFactory().constructCollectionType(List.class, String.class));
+  }
+
+  /**
+   * 把请求体里的 model 换成上游认识的名字，其余字段原样保留。
+   * <p>为什么必须有这一步：carpet 对外的模型名是 {@code provider/modelId}（如 {@code xf/deepseek-v4-pro}），
+   * 而上游只认 {@code deepseek-v4-pro}。原样转发会被中转站判成「未知模型」
+   * （真机上就是 503 {@code No available channel for model xf/deepseek-v4-pro}）。
+   * <p>只在名字真的不同时才重新序列化；已经一致时返回原始字节，不做无谓改动。
+   */
+  public static byte[] withModel(byte[] bytes, String model) {
+    JsonNode root = MAPPER.readTree(bytes);
+    if (!(root instanceof ObjectNode object)) return bytes;
+    JsonNode current = object.get("model");
+    if (current != null && current.equals(MAPPER.getNodeFactory().textNode(model))) return bytes;
+    object.put("model", model);
+    return MAPPER.writeValueAsBytes(object);
   }
 }

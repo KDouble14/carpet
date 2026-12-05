@@ -5,6 +5,7 @@
 //   Authorization: Bearer good-key            → 正常
 //   其它任何 Key                                → 401 invalid_api_key
 //   body.messages 为空数组                      → 400 empty_array（模拟「请求本身有问题」）
+//   body.model 里带 '/'                         → 400 model_not_found（真实中转站不认 provider/model 前缀）
 //   body.stream === true                       → text/event-stream，每 200ms 一块，共 6 块后 [DONE]
 //   流式且某条 content 含 "abort"               → 发 3 块后直接断开连接（模拟上游中途挂掉）
 //   GET /v1/models                             → 模型列表
@@ -74,6 +75,11 @@ const server = http.createServer(async (req, res) => {
   }
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
     return json(res, 400, errorBody("[] is too short - 'messages'", 'empty_array', 'messages'));
+  }
+  // 像真实中转站一样严格：只认裸模型名。带 '/' 的说明网关没把 provider/modelId 改写成 modelId
+  // （真机上这就是 503 "No available channel for model xf/deepseek-v4-pro"）。
+  if (typeof body.model === 'string' && body.model.includes('/')) {
+    return json(res, 400, errorBody(`unknown model: ${body.model}`, 'model_not_found', 'model'));
   }
 
   const model = body.model ?? 'mock-model';

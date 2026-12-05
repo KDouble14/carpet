@@ -25,8 +25,8 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * POST /v1/chat/completions —— P0：原样转发。
- * 只解析 body 里的 model / stream 两个字段用于选路；body 一个字节都不改地发给上游。
+ * POST /v1/chat/completions —— P0：透传。
+ * 只改 body 里的 model 字段（换成上游认识的名字），其余字段与响应字节一律原样搬运。
  */
 @RestController
 public class ChatCompletionsController {
@@ -90,10 +90,16 @@ public class ChatCompletionsController {
     log.info("[{}] {} -> {} stream={} key={}", traceId, access == null ? "?" : access.subject(),
         resolved.id(), stream, key.key().hint());
 
-    // 2. 发上游
-    UpstreamResponse up = providerClient.chat(provider.baseUrl(), key.secret(), body, stream);
+    // 2. 把 model 改写成上游认识的名字（provider/modelId → modelId），其余字节不动
+    byte[] upstreamBody = Json.withModel(body, model.modelId());
+    if (!model.modelId().equals(view.model())) {
+      log.info("[{}] upstream model name: {} -> {}", traceId, view.model(), model.modelId());
+    }
 
-    // 3. 把结果交回去
+    // 3. 发上游
+    UpstreamResponse up = providerClient.chat(provider.baseUrl(), key.secret(), upstreamBody, stream);
+
+    // 4. 把结果交回去
     if (access != null && access.gatewayKey() != null) {
       gatewayKeys.touch(access.gatewayKey().id(), System.currentTimeMillis());
     }

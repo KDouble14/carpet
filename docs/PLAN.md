@@ -790,6 +790,12 @@ groups:
   → 结论：`build.cmd` 全 ASCII；`smoke.ps1` 存成 **UTF-8 with BOM**，且注意本仓库的编辑流程会去掉 BOM，改完要补。
 - **上游「干净地断开」和「正常结束」在纯字节透传下无法区分**：TCP 正常关闭（FIN，没发 `[DONE]`）在客户端看来就是 EOF，网关只能当正常结束；只有连接被复位（RST）才会抛 I/O 异常、才能回 `event: error`。
   → 所以假上游用 `resetAndDestroy()` 造 RST；真实的「缺 `[DONE]` 截断」要等 P2 引入解析后再按「有没有 `[DONE]`」判定。面试可讲。
+- **模型名必须改写**（接真实中转站才暴露的 bug）：carpet 对外是 `provider/modelId`（如 `xf/deepseek-v4-pro`），
+  上游只认 `modelId`（`deepseek-v4-pro`）。原样转发会被中转站判成未知模型——真机上是
+  `503 No available channel for model xf/deepseek-v4-pro`。修法是转发前只改 `model` 这一个字段，其余字节不动。
+  ⚠️ 这个 bug 一开始被自己的冒烟测试掩盖了：假上游对模型名不挑，`mock/m1` 和 `m1` 都能过。
+  现在假上游会像真实中转站一样拒绝带 `/` 的名字，所以这类回归跑一遍就能发现。
+  **教训：假上游要「刻薄」，越像真实上游越好；否则测试只是安慰剂。**
 - **测试「客户端中断」必须用 RST**：.NET 的 `HttpResponseMessage.Dispose()` 是优雅关闭，网关侧仍写得进去，测不出来；要 `SO_LINGER=0` 让内核直接发 RST，才等于「客户端进程被杀」（实测 0.7s 生效）。
 - Windows PowerShell 5.1 上跑测试脚本还有一个坑：`[string]` 形参收到 `$null` 会变空串，用 `$null -ne $s` 判断会给 GET 请求挂上空 body，.NET 直接拒绝（"无法发送具有此谓词类型的内容正文"）。用 `[string]::IsNullOrEmpty`。
 
