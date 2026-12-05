@@ -1,0 +1,140 @@
+# carpet
+
+> 本地运行、可对局域网开放的 LLM 网关：把多个中转站 / 厂商的 Key 和模型池化成**一个 OpenAI 兼容端点**。
+> Key 失效、被限流或模型下线时自动转移；每次调用都能看到真实模型与真实花费。
+
+**状态**：P0（能转发的代理）开发中。完整路线图、技术决策与每期验收标准见 [docs/PLAN.md](docs/PLAN.md)。
+
+## 为什么做它
+
+- 手里有好几个中转站、每个站好几把 Key，客户端却只能填一个地址一把 Key
+- Key 余额没了 / 被限流 / 模型下线，要挨个改各处配置
+- 用了便宜的降级模型却不知道
+
+carpet 把这些挪进一个本地服务：
+
+```
+Codex / DSH / curl ──► carpet (127.0.0.1:8787) ──► 中转站 A（Key × 3）
+                          │  选路 · 故障转移 · 计量  ──► 中转站 B（Key × 2）
+                          └─► 网页管理台 + 托盘        ──► 官方 API
+```
+
+## 环境要求
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| JDK | 21 | 虚拟线程需要 21 |
+| Maven | 3.9+ | 不需要改全局 `settings.xml` |
+| Node.js | 22（可选） | 仅开发管理台前端时需要（P3 起） |
+
+## 构建与启动
+
+```bat
+build.cmd package
+start.cmd
+```
+
+`build.cmd` 只在**当前进程**里把 `JAVA_HOME` 指到 JDK 21，不改系统 PATH / JAVA_HOME；
+首次运行会从 `.mvn\maven.config.example` 复制出 `.mvn\maven.config`，依赖放到项目私有的 Maven 仓库（默认 `E:/maven/carpet`，按需修改）。
+
+`start.cmd` 干同一件事：用**显式指定的 JDK 21** 跑 jar。这台机器的全局 `JAVA_HOME` 还指着 JRE 8，
+直接敲 `java -jar` 会报 `UnsupportedClassVersionError`，所以用它省事。想换 JDK 就设 `CARPET_JDK_HOME`。
+
+非 Windows，或 JDK 21 已在 PATH 上：
+
+```bash
+mvn package
+java -jar target/carpet-0.1.0-SNAPSHOT.jar
+```
+
+首次启动会自动：
+
+- 创建 `data/carpet.db`（SQLite，WAL 模式）并执行建表迁移
+- 生成 `data/master.key`（上游 Key 的 AES-GCM 主密钥；也可用环境变量 `CARPET_MASTER_KEY` 指定，Base64 的 32 字节）
+
+## 自测（不需要真实中转站，也不花你的额度）
+
+```powershell
+# 起一个假的 OpenAI 上游 + 一个临时数据目录的 carpet，把验收项逐条跑一遍
+powershell -ExecutionPolicy Bypass -File tools\smoke.ps1
+```
+
+31 项检查覆盖：非流式 / 流式透传、是否真的逐块到达、客户端中断、上游断流、错误原样透传、网关 Key、
+管理面隔离（Host / Origin / 局域网）、局域网三态、密钥加密入库、日志里的 `trace_id`。
+
+脚本用**临时数据目录**，跑完自动清理，不碰你的 `data/`；也不需要真 Key——假上游（`tools/mock-upstream.mjs`，零依赖）只认 `good-key`。
+
+> `tools/smoke.ps1` 存成 UTF-8 **with BOM**：Windows PowerShell 5.1 读无 BOM 的脚本会按 GBK 解码，中文注释会把语法搞坏。
+
+## 三分钟上手
+
+管理台页面在 P3 提供，P0 先用接口（本机 `curl` 即可，管理接口只允许本机访问）：
+
+```bash
+# 1) 添加一个中转站（baseUrl 填到 /v1 为止）
+curl -X POST http://127.0.0.1:8787/api/admin/providers \
+  -H "Content-Type: application/json" \
+  -d '{"id":"xf","name":"我的中转站","baseUrl":"https://your-relay.example.com/v1"}'
+
+# 2) 录入一把上游 Key（明文只在这一次请求里出现，库里是 AES-GCM 密文）
+curl -X POST http://127.0.0.1:8787/api/admin/provider-keys \
+  -H "Content-Type: application/json" \
+  -d '{"providerId":"xf","name":"主力","secret":"sk-..."}'
+
+# 3) 登记模型
+curl -X POST http://127.0.0.1:8787/api/admin/models \
+  -H "Content-Type: application/json" \
+  -d '{"providerId":"xf","modelId":"deepseek-v4-pro"}'
+
+# 4) 像调用 OpenAI 一样调用 carpet（模型写成 provider/model）
+curl http://127.0.0.1:8787/v1/models
+curl -N http://127.0.0.1:8787/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"xf/deepseek-v4-pro","messages":[{"role":"user","content":"你好"}],"stream":true}'
+```
+
+### 接到 DSH
+
+在 DSH 的 provider 配置里新增一项，指向 carpet（片段由你手动粘贴——carpet 不会改任何 agent 的配置文件）：
+
+```yaml
+api: openai-completions
+baseURL: http://127.0.0.1:8787/v1
+apiKey: cp_xxxxxxxx        # 本机使用可不填；局域网使用必须填，见下一节
+```
+
+字段名以你 DSH 里现有 provider 的写法为准。Codex（Responses 协议）与 Claude Code（Anthropic Messages）的原生接入在 P4 提供，进度见 PLAN。
+
+## 给局域网的人用
+
+默认只监听 `127.0.0.1`。开放给局域网只需改一个环境变量：
+
+```bat
+set CARPET_LISTEN=0.0.0.0
+start.cmd
+```
+
+- 远程请求**必须**带网关 Key：`Authorization: Bearer cp_xxx`。在本机的管理接口里生成（明文只显示一次）：
+
+  ```bash
+  curl -X POST http://127.0.0.1:8787/api/admin/gateway-keys \
+    -H "Content-Type: application/json" -d "{\"name\":\"colleague-a\"}"
+  ```
+- **管理接口（`/api/admin/**`）永远只允许本机访问**：局域网里的人能调用模型，但看不到你的上游 Key，也改不了配置。
+
+## 安全说明
+
+| 内容 | 存法 |
+|---|---|
+| 上游 API Key | AES-256-GCM 加密入库；主密钥在 `data/master.key` 或环境变量 `CARPET_MASTER_KEY` |
+| 网关 Key（`cp_xxx`） | 只存 SHA-256 哈希，明文只在创建时显示一次 |
+| `data/` 目录 | 数据库 + 主密钥，**已 gitignore，绝不提交** |
+
+## 技术栈
+
+Java 21 · Spring Boot 4.2（Spring MVC + 虚拟线程）· JDK `HttpClient` · SQLite（WAL）+ `JdbcClient` · Jackson 3 ·
+Vue 3 + Vite + TypeScript + Element Plus（管理台，P3）。
+
+## License
+
+[MIT](LICENSE)。设计上参考了 [magpie](https://github.com/yetone/magpie)（MIT）的命名空间、失败分类与降级可见性思路。

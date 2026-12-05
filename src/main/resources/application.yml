@@ -1,0 +1,39 @@
+server:
+  # 127.0.0.1 = 只给本机用。设置环境变量 CARPET_LISTEN=0.0.0.0 即对局域网开放（PLAN §4.9）。
+  address: ${CARPET_LISTEN:127.0.0.1}
+  port: ${CARPET_PORT:8787}
+  compression:
+    # 压缩会让 SSE 分块输出变成攒一批再发，网关自己透传字节，不需要
+    enabled: false
+
+spring:
+  application:
+    name: carpet
+  threads:
+    virtual:
+      # JDK 21 虚拟线程：流式转发期间线程阻塞等待上游，但不再占用平台线程
+      enabled: true
+  datasource:
+    # SQLite：单文件、WAL 模式，读写可并发（写仍是串行的，所以请求日志在 P3 要异步批量写）
+    url: jdbc:sqlite:${carpet.data-dir}/carpet.db
+    hikari:
+      pool-name: carpet
+      maximum-pool-size: 4
+      data-source-properties:
+        journal_mode: WAL
+        busy_timeout: 5000
+        foreign_keys: ON
+        synchronous: NORMAL
+
+carpet:
+  # 数据目录：SQLite 库、主密钥、日志。相对路径相对于启动目录。
+  data-dir: ${CARPET_DATA:./data}
+  # 上游 Key 的 AES-GCM 主密钥（Base64 的 32 字节）。留空则首次启动自动生成 data/master.key
+  master-key: ${CARPET_MASTER_KEY:}
+
+logging:
+  level:
+    root: INFO
+    io.github.kdouble.carpet: INFO
+  file:
+    name: ${carpet.data-dir}/logs/carpet.log

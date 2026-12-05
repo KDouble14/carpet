@@ -1,0 +1,30 @@
+# ---- build output ----
+target/
+build/
+
+# ---- frontend (P3 起) ----
+node_modules/
+web/dist/
+.npm-cache/
+
+# ---- runtime data：数据库、主密钥、日志，永远不提交 ----
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+logs/
+*.log
+.env
+.env.*
+
+# ---- 只属于本机的 Maven 配置（含本地仓库路径） ----
+.mvn/maven.config
+
+# ---- IDE / OS ----
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

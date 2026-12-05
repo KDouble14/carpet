@@ -1,0 +1,12 @@
+# 行尾规范：仓库里一律 LF（除了 cmd/bat —— cmd.exe 对 LF 的批处理有已知问题，必须 CRLF）。
+# 这样同一份 V1__init.sql 在任何机器上算出来的迁移校验和都一致。
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# 二进制 / 不该被文本处理的
+*.png binary
+*.jpg binary
+*.ico binary
+*.jar binary
+*.db binary
