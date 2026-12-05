@@ -743,11 +743,12 @@ groups:
 
 **目标**：证明「我能把字节原样搬过去」。一行业务逻辑都不要有。
 
-**进度（2026-12-05）**：代码写完并**已构建通过**（36 个源文件 + 5 个测试，`build.cmd verify` 绿：15 个单测全过，jar 已出）。
-用 `tools\smoke.ps1`（假上游，不碰真实中转站与 Key）跑 **31 项检查全通过**，其中：
-非流式 / 流式透传（首尾间隔 1201ms，证明逐块而非攒批）、客户端 RST 后 **0.7 秒**记到 `client_disconnected`、
+**进度（2026-12-05）**：**P0 完成**。`build.cmd verify` 绿（18 个单测），`tools\smoke.ps1` **31 项全通过**，已推送 `github.com/KDouble14/carpet`。
+两条线都验过：
+① **假上游线**（`tools\mock-upstream.mjs`，不碰真 Key）：流式首尾间隔 1201ms 证明逐块、客户端 RST 后 **0.7 秒**记到 `client_disconnected`、
 上游断流回 `event: error`、错误体原样透传（400 / 401）、密钥库里查不到明文、局域网三态（无 Key 401 / 有 Key 200 / 管理面 403）。
-**只剩验收第 8 条（接 DSH）与 git 首次提交**。
+② **真实中转站线**（`https://llmapi.xfcxb.com/v1`）：非流式 **799ms** 返回 `carpet ok`；流式 **79 个 data 块**、首块 330ms / 末块 532ms、`[DONE]` 齐全。
+**只剩验收第 8 条（你手动在 DSH 里改 baseURL）**。
 
 **功能清单**
 
@@ -762,18 +763,21 @@ groups:
 - [x] 上游 Key 加密存储（AES-256-GCM）
 - [x] 结构化日志：`trace_id`、上游耗时、状态
 - [x] README、LICENSE（MIT）、`.gitignore`（不含任何密钥 / 数据库 / 本机配置）
-- [x] 联调工具：`tools/mock-upstream.mjs`（假上游）+ `tools/smoke.ps1`（31 项自动验收）
+- [x] 模型名改写：对外的 `provider/modelId` 转发前换成上游的 `modelId`（只改这一个字段，其余字节不动）
+- [x] 联调工具：`tools/mock-upstream.mjs`（假上游，**会像真上游一样拒绝带 `/` 的模型名**）+ `tools/smoke.ps1`（31 项自动验收）
 
 **验收标准（逐条实测）**
 
 1. [x] `GET /v1/models` 返回 OpenAI 格式的模型列表。
-2. [x] 非流式：经中转站成功返回，结构符合 OpenAI schema。（用假上游验的；真实中转站等你配）
-3. [x] 流式：能**逐块**看到输出，最后有 `data: [DONE]`。（实测 7 个 data 块，首尾间隔 1201ms）
+2. [x] 非流式：**经真实中转站**（`llmapi.xfcxb.com`）成功返回，结构符合 OpenAI schema（799ms / `carpet ok`）。
+3. [x] 流式：能**逐块**看到输出，最后有 `data: [DONE]`。（假上游 7 块、首尾间隔 1201ms；真实中转站 79 块、首尾 330→532ms）
 4. [x] 中断：流式跑到一半断开，**0.7 秒**内日志出现 `client_disconnected`，上游连接同时关闭。
 5. [x] 错误模型名 → 404，错误体符合 OpenAI 的 `{"error":{...}}`；裸名歧义 → 400 并列出候选。
 6. [x] 带一个伪造的 `cp_xxx` → 401；本机不带 Key → 通过。
 7. [x] 打开数据库文件确认 `provider_key.secret_cipher` **不是明文**（连 WAL 一起搜，也没有网关 Key 明文）。
-8. [ ] **DSH 接入**：在 DSH 里加一个 provider（`api: openai-completions`，`baseURL: http://127.0.0.1:8787/v1`），能正常对话。片段由 carpet 生成，由你手动粘贴。**（等你操作）**
+8. [ ] **DSH 接入**：在 DSH 里加一个 provider（`api: openai-completions`，`baseURL: http://127.0.0.1:8787/v1`），能正常对话。
+   carpet 侧**已就绪**：provider `xf`（`https://llmapi.xfcxb.com/v1`）+ 上游 Key + 4 个模型已入库，跑 `start.cmd` 即可；
+   你只需在 DSH 里加 provider 并把模型名写成 `xf/deepseek-v4-pro` 这种形式（carpet 会自动改写成上游认的名字）。
 9. [x] **局域网模式**：`CARPET_LISTEN=0.0.0.0` 后，非回环地址不带 Key → 401；带有效网关 Key → 200；`/api/admin/**` → 403。（本机用局域网 IP 访问，与远端设备同一条代码路径）
 10. [x] `build.cmd verify` 全绿（15 个单测）。
 
