@@ -77,6 +77,12 @@ public class ModelRepository {
     db.sql("DELETE FROM model WHERE id = :id").param("id", id).update();
   }
 
+  /** MODEL_GONE 时标记不可用（管理台可以再改回来）。 */
+  public void setAvailable(String id, boolean available, long now) {
+    db.sql("UPDATE model SET available = :av, updated_at = :now WHERE id = :id")
+        .param("av", available ? 1 : 0).param("now", now).param("id", id).update();
+  }
+
   private static MapSqlParameterSource source(ModelRow m) {
     return new MapSqlParameterSource()
         .addValue("id", m.id())

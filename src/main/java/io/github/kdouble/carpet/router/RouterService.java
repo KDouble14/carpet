@@ -7,6 +7,7 @@ import io.github.kdouble.carpet.provider.UpstreamResponse;
 import io.github.kdouble.carpet.store.entity.ModelRow;
 import io.github.kdouble.carpet.store.entity.Provider;
 import io.github.kdouble.carpet.store.entity.ProviderKey;
+import io.github.kdouble.carpet.store.repository.ModelRepository;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -21,19 +22,19 @@ import org.springframework.stereotype.Component;
 
 /**
  * 路由核心（PLAN §4.3 分流决策表）。**所有入口都必须走这里**，不许出现第二套路由逻辑。
- * <p>循环语义：
  * <pre>
- * for candidate in 候选链:                       # P1 只有 1 个；P2 起是多模型降级链
+ * for candidate in 候选链:                       # 单模型 = 1 个候选；路由组 = 多个
  *     for key in 该 provider 的可用 Key:
  *         result = call(candidate, key)
  *         SUCCESS          -> 返回
  *         CREDENTIAL/QUOTA -> 禁用这把 Key，换下一把
  *         RATE_LIMIT       -> 降级 + 短冷却，换下一把
  *         UPSTREAM         -> 降级，换下一把
- *         REQUEST / MODEL_GONE / CONTEXT_OVERFLOW -> 原样回给客户端，**不重试**
- * return 503 + 每个 Key 的失败摘要
+ *         MODEL_GONE       -> 标记该模型不可用，换下一个候选模型
+ *         REQUEST / CONTEXT_OVERFLOW -> 原样回给客户端，**不重试、不换模型**
+ * return 503 + 每个 Key / 每个候选的失败摘要
  * </pre>
- * <p>「不重试」那三类是硬约束：把坏请求重试一遍，会把池子里所有 Key 依次打到禁用，
+ * <p>「不重试」那两类是硬约束：把坏请求重试一遍，会把池子里所有 Key 依次打到禁用，
  * 一次恶意或写错的请求就能让全站瘫痪。
  */
 @Component
@@ -44,7 +45,8 @@ public class RouterService {
   public record Candidate(ModelRow model, Provider provider) {}
 
   /** 一次失败的记录，用于「全灭」时向客户端交代每个 Key 各自怎么挂的。 */
-  public record Failure(int keyIndex, String keyHint, FailureClass failureClass, int status, String reason) {}
+  public record Failure(String modelId, int keyIndex, String keyHint, FailureClass failureClass, int status,
+                        String reason) {}
 
   /**
    * 路由结果，三种形态：
@@ -70,33 +72,43 @@ public class RouterService {
   private final StickyRouter sticky;
   private final FailureClassifier classifier;
   private final ProviderClient providerClient;
+  private final ModelRepository models;
 
   public RouterService(KeySelector keySelector, KeyHealthService keyHealth, StickyRouter sticky,
-                       FailureClassifier classifier, ProviderClient providerClient) {
+                       FailureClassifier classifier, ProviderClient providerClient, ModelRepository models) {
     this.keySelector = keySelector;
     this.keyHealth = keyHealth;
     this.sticky = sticky;
     this.classifier = classifier;
     this.providerClient = providerClient;
+    this.models = models;
   }
 
   public Outcome chat(String traceId, String sessionId, String requestedModel, List<Candidate> chain,
                       byte[] body, boolean stream) {
     List<Failure> failures = new ArrayList<>();
     ModelRow firstModel = chain.isEmpty() ? null : chain.get(0).model();
+    // 终态（MODEL_GONE）时留给客户端的最后一个上游响应：候选链走完还没有下一次机会，就把它交回去
+    UpstreamResponse terminal = null;
+    byte[] terminalBody = null;
+    ModelRow terminalModel = null;
+    ProviderKey terminalKey = null;
+    int terminalIndex = 0;
 
-    for (Candidate candidate : chain) {
+    for (int c = 0; c < chain.size(); c++) {
+      Candidate candidate = chain.get(c);
       ModelRow model = candidate.model();
       Provider provider = candidate.provider();
       Map<String, FailureClass> remap = FailureClassifier.parseRemap(provider.errorRemap());
       byte[] upstreamBody = Json.withModel(body, model.modelId());
       if (!model.modelId().equals(requestedModel)) {
-        log.info("[{}] upstream model name: {} -> {}", traceId, requestedModel, model.modelId());
+        log.debug("[{}] upstream model name: {} -> {}", traceId, requestedModel, model.modelId());
       }
 
       Set<String> tried = new HashSet<>();
+      boolean nextCandidate = false;
       int index = 0;
-      while (true) {
+      while (!nextCandidate) {
         KeySelector.Selected selected = keySelector.pick(provider.id(), sessionId, tried);
         if (selected == null) break;
         ProviderKey key = selected.key();
@@ -110,7 +122,7 @@ public class RouterService {
           // 连不上 / 读超时：归 UPSTREAM，换下一把 Key 再试（这类失败通常与 Key 无关，但换一个出口经常就好了）
           keyHealth.failure(key, FailureClass.UPSTREAM);
           sticky.forgetKey(key.id());
-          failures.add(new Failure(index, key.hint(), FailureClass.UPSTREAM, 502, safeMessage(e)));
+          failures.add(new Failure(model.id(), index, key.hint(), FailureClass.UPSTREAM, 502, safeMessage(e)));
           log.warn("[{}] key#{} UPSTREAM -> degraded ({}), trying next", traceId, index, safeMessage(e));
           continue;
         } finally {
@@ -121,7 +133,8 @@ public class RouterService {
         if (up.status() >= 200 && up.status() < 300) {
           keyHealth.success(key);
           sticky.bind(sessionId, key.id());
-          log.info("[{}] key#{} ok ({}) {}", traceId, index, key.hint(), model.id());
+          log.info("[{}] key#{} ok ({}) {}{}", traceId, index, key.hint(), model.id(),
+              c > 0 ? " [fallback #" + (c + 1) + "]" : "");
           return new Outcome(up, null, model, key, index, failures);
         }
 
@@ -131,30 +144,55 @@ public class RouterService {
         if (cls == null) cls = FailureClass.UPSTREAM;
 
         if (!cls.blamesKey()) {
-          // REQUEST / MODEL_GONE / CONTEXT_OVERFLOW：重试没有意义，原样回给客户端
-          log.warn("[{}] upstream {} for {} -> {} (not retried): {}", traceId, up.status(), model.id(), cls,
-              preview(err));
+          log.warn("[{}] upstream {} for {} -> {} (not retried on this model): {}", traceId, up.status(), model.id(),
+              cls, preview(err));
+          if (cls == FailureClass.MODEL_GONE) {
+            boolean permanent = classifier.modelGonePermanently(up.status(), err);
+            if (permanent) {
+              models.setAvailable(model.id(), false, System.currentTimeMillis());
+              log.warn("[{}] model {} marked unavailable (MODEL_GONE, {}); moving to next candidate", traceId,
+                  model.id(), up.status());
+            } else {
+              log.warn("[{}] model {} looks temporarily unavailable ({}); NOT marking it, trying next candidate",
+                  traceId, model.id(), up.status());
+            }
+            // 记下这次终态响应：万一后面没有候选了，客户端看到的就是它
+            terminal = up;
+            terminalBody = err;
+            terminalModel = model;
+            terminalKey = key;
+            terminalIndex = index;
+            failures.add(new Failure(model.id(), index, key.hint(), cls, up.status(), preview(err)));
+            nextCandidate = true;
+            continue;
+          }
+          // REQUEST / CONTEXT_OVERFLOW：换模型也没用，直接回给客户端
           return new Outcome(new UpstreamResponse(up.status(), up.contentType(), null), err, model, key, index,
               failures);
         }
 
         ProviderKey after = keyHealth.failure(key, cls);
         if (ProviderKey.DISABLED.equals(after.health())) sticky.forgetKey(key.id());
-        failures.add(new Failure(index, key.hint(), cls, up.status(), preview(err)));
-        log.warn("[{}] key#{} {} -> {} ({}), trying next", traceId, index, cls,
+        failures.add(new Failure(model.id(), index, key.hint(), cls, up.status(), preview(err)));
+        log.warn("[{}] key#{} {} -> {} ({})", traceId, index, cls,
             ProviderKey.DISABLED.equals(after.health()) ? "disabled" : "degraded", key.hint());
       }
 
-      // 这个模型的 Key 都试过了：P1 只有一个候选，走到这里就是全灭；P2 起会在这里换下一个模型
-      log.warn("[{}] no usable key left for {} ({} attempts failed)", traceId, model.id(), failures.size());
+      if (!nextCandidate) {
+        log.warn("[{}] no usable key left for {} ({} failures so far)", traceId, model.id(), failures.size());
+      }
+    }
+
+    if (terminal != null) {
+      return new Outcome(new UpstreamResponse(terminal.status(), terminal.contentType(), null), terminalBody,
+          terminalModel, terminalKey, terminalIndex, failures);
     }
     return new Outcome(null, null, firstModel, null, 0, failures);
   }
 
   private static byte[] readErrorBody(InputStream in) {
     try (InputStream stream = in) {
-      byte[] all = stream.readNBytes(ERROR_BODY_LIMIT);
-      return all;
+      return stream.readNBytes(ERROR_BODY_LIMIT);
     } catch (IOException e) {
       return new byte[0];
     }

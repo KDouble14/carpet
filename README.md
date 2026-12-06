@@ -62,10 +62,11 @@ powershell -ExecutionPolicy Bypass -File tools\smoke.ps1
 powershell -ExecutionPolicy Bypass -File tools\smoke.ps1 -Slow
 ```
 
-47 项检查覆盖：非流式 / 流式透传、是否真的逐块到达、客户端中断、上游断流、错误原样透传、网关 Key、
-管理面隔离（Host / Origin / 局域网）、局域网三态、密钥加密入库、日志里的 `trace_id`，
+58 项检查覆盖：非流式 / 流式透传、是否真的逐块到达、客户端中断、上游断流、错误原样透传、网关 Key、管理面隔离（Host / Origin / 局域网）、局域网三态、密钥加密入库、日志里的 `trace_id`，
 以及 **Key 池故障转移**：坏 Key 自动换、坏请求不误伤（状态快照前后一致）、全灭 503 摘要、
-429 冷却 30 秒、冷却到期半开探活恢复、重启后禁用状态保持、同会话粘在同一把 Key 上。
+429 冷却 30 秒、冷却到期半开探活恢复、重启后禁用状态保持、同会话粘在同一把 Key 上；
+还有 **跨模型降级**：首选模型下线自动换下一个、`X-Fallback` 三件套、响应 `model` 改成实际模型、
+能力闸门拦住不支持工具调用的模型、成员全不可用时 503 逐条说明。
 
 脚本用**临时数据目录**，跑完自动清理，不碰你的 `data/`；也不需要真 Key——假上游（`tools/mock-upstream.mjs`，零依赖）
 认 `good-key`/`good-key-2`…，另备 `ratelimit-key` / `quota-key` / `server-key` / `quota-once-key` 四种故障 Key。
@@ -110,6 +111,25 @@ apiKey: cp_xxxxxxxx        # 本机使用可不填；局域网使用必须填，
 ```
 
 字段名以你 DSH 里现有 provider 的写法为准。Codex（Responses 协议）与 Claude Code（Anthropic Messages）的原生接入在 P4 提供，进度见 PLAN。
+
+### 跨模型降级（一组候选，坏了自动换）
+
+```bash
+# 把两个模型编成一个组：首选 deepseek-v4-pro，它没了就换 glm-5.3
+curl -X POST http://127.0.0.1:8787/api/admin/routing-groups \
+  -H "Content-Type: application/json" \
+  -d '{"id":"daily","description":"日常主力","requireTools":true,
+       "members":["xf/deepseek-v4-pro","xf/glm-5.3"]}'
+
+# 客户端只要写 group/daily
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"group/daily","messages":[{"role":"user","content":"你好"}]}'
+```
+
+降级时响应头会带上 `X-Fallback: 1`、`X-Fallback-Reason: model_gone`、`X-Fallback-Chain: xf/a > xf/b`，
+非流式响应体里的 `model` 也会改成**实际使用的模型**——绝不静默降级。`requireTools` / `minContext` /
+`maxPriceRatio` 三个闸门保证「降级目标」在能力与价格上是可以接受的。
 
 ## 给局域网的人用
 

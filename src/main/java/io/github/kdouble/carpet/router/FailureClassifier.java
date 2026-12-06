@@ -61,6 +61,26 @@ public class FailureClassifier {
     return m.find() ? m.group(1) : null;
   }
 
+  /**
+   * 这个「模型不存在」是不是**永久性**的（可以安全地把模型标成不可用）。
+   * <p>为什么要分：404 / {@code model_not_found} 是硬证据；而中转站的
+   * {@code 503 No available channel for model X} 往往只是上游通道临时抽风，
+   * 把这种当成永久的，会把一次抖动变成「模型永久下线」——用户再也没法用。
+   */
+  public boolean modelGonePermanently(int status, byte[] body) {
+    if (status == 404) return true;
+    String text = body == null ? "" : new String(body, 0, Math.min(body.length, SNIFF_LIMIT), StandardCharsets.UTF_8);
+    String code = firstCode(text);
+    String c = code == null ? "" : code.toLowerCase(Locale.ROOT);
+    if (c.equals("model_not_found") || c.equals("model_not_supported") || c.equals("unknown_model")
+        || c.equals("model_decommissioned") || c.equals("model_not_exist")) {
+      return true;
+    }
+    String t = text.toLowerCase(Locale.ROOT);
+    return t.contains("model not found") || t.contains("unknown model") || t.contains("no such model")
+        || t.contains("模型不存在");
+  }
+
   private static FailureClass byKeywords(String text, int status, String code) {
     String t = text.toLowerCase(Locale.ROOT);
     String c = code == null ? "" : code.toLowerCase(Locale.ROOT);

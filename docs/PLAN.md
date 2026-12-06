@@ -850,32 +850,41 @@ groups:
 
 ---
 
-### P2 · 跨模型降级
+### P2 · 跨模型降级 —— ✅ 完成（58 项冒烟全绿）
 
 **目标**：首选模型本身没了，能退到下一个，而且**说得出为什么**。
 
 **功能清单**
 
-- [ ] `routing_group` / `routing_group_member` 表与增删改查，`mode=order`
-- [ ] `group/name` → 候选链展开（替换 P0 里「group/ 暂不支持」的占位）
-- [ ] `GuardEvaluator`：`require`、`minContext`、`maxPriceRatio`
-- [ ] `MODEL_GONE` 处理：标记不可用，跳过该候选
-- [ ] 降级标记：`X-Fallback*` 头 + 响应 `model` 用实际模型（最小解析：只改这一个字段）
-- [ ] 日志记 `model_requested` / `model_actual` / `fallback_reason`
-- [ ] 流式已开始后上游中断：发 SSE `error` 事件后结束，**不假装重试**
+- [x] `routing_group` / `routing_group_member` 表与增删改查（`/api/admin/routing-groups`），`mode=order`
+- [x] `group/name` → 候选链展开（`CandidatePlanner`，替换 P0 里「group/ 暂不支持」的占位）
+- [x] `GuardEvaluator`：`requireTools`、`minContext`、`maxPriceRatio`（被拦的成员会留下原因）
+- [x] `MODEL_GONE` 处理：标记不可用，跳过该候选（**只有 404 / `model_not_found` 才算永久**，见坑 1）
+- [x] 降级标记：`X-Fallback` / `X-Fallback-Reason` / `X-Fallback-Chain` + 响应 `model` 用实际模型（最小解析：只改这一个字段）
+- [x] 日志记请求模型与实际模型（`fallback A -> B reason=...`）
+- [x] 流式已开始后上游中断：发 SSE `error` 事件后结束，**不假装重试**（P0 已实现，本轮回归仍通过）
 
-**验收标准**
+**验收标准（全部实测）**
 
-1. 组 `daily = [A, B]`，正常请求无 `X-Fallback` 头。
-2. 把 A 的 `model_id` 改成不存在的名字：仍成功；有 `X-Fallback: 1` 与原因；响应 `model` 是 B；日志两者都记了。
-3. **Guard 拦截**：B 不支持 tools，请求带 `tools` 时不得降级到 B。
-4. **流式中断**：上游吐了 3 个 chunk 后断开，客户端收到 `error` 事件并正常结束，不 hang、不静默截断。
-5. 成员全部不可用 → 503 + 每个成员的失败原因。
+1. **正常请求不误报** ✅ 组 `ok = [mock/m1, mock/gone-model]` → 200 且**没有** `X-Fallback` 头（`C1b`）。
+2. **首选没了就降级** ✅ 组 `fb = [mock/gone-model, mock/m1]` → 200；`X-Fallback: 1`、`Reason: model_gone`、
+   `Chain: mock/gone-model > mock/m1`；响应 `model` = `mock/m1`；日志有 `mock/gone-model marked unavailable` 与
+   `fallback mock/gone-model -> mock/m1`；该模型 `available` 落库为 false（`C2a–C2f`）。
+3. **Guard 拦截** ✅ 组 `tguard = [mock/m1, mock/no-tools]`（`requireTools`）→ 候选链只有 `[mock/m1]`，
+   日志 `group tguard -> [mock/m1] (skipped: 1)`；唯一成员不支持工具时 → 503 `no_usable_candidate`
+   且原因是 `guard: model does not support tool calling`（`C4a/C4b`）。
+4. **流式中断** ✅ 上游吐 3 块后 RST 断开 → 客户端收到 `event: error` + `upstream_interrupted`，进程不 hang（P0 的 A4 检查，本轮仍绿）。
+5. **全灭** ✅ 成员全不可用 → 503 `no_usable_candidate` + `details[]` 逐个说明（`C3`）；组名写错 → 404 `group_not_found`（`C5`）。
 
 **已知坑**
 
-- **静默降级**：忘了改响应里的 `model`，最常见也最致命。
-- 组嵌套组时要防环。
+- **静默降级**：忘了改响应里的 `model`，最常见也最致命。本项目把三件事绑在一起：响应头、响应体 `model`、日志。
+- 🐞 **`MODEL_GONE` 要区分「永久」与「临时」**：404 / `model_not_found` 是硬证据，可以标记不可用；
+  而中转站的 `503 No available channel for model X` 往往只是通道临时抽风——把它当永久的，
+  一次抖动就把模型永久下线了。现在用 `FailureClassifier.modelGonePermanently()` 分开处理（临时的那种只换候选、不标记）。
+- **流式响应体里的 `model` 不改写**：SSE 每个 chunk 都改需要逐块解析，风险大于收益。降级的真实性靠响应头
+  （`X-Fallback*`）与日志表达；非流式响应体里的 `model` 会改成实际模型。JSON 里的 `model` 与上游原始值不一致时以头为准。
+- 组嵌套组要防环：P2 的成员只允许已注册的**模型**（`POST` 时校验），不支持嵌套组，所以暂时没有环。
 
 ---
 
@@ -1016,7 +1025,7 @@ Error                                 →   response.failed / error
 |---|---|---|---|
 | P0 | 实现 OpenAI 兼容的流式转发网关，字节级透传，客户端中断时及时释放上游连接；本机 / 局域网双访问边界（网关 Key 只存哈希、管理面仅本机） | 转发额外延迟 | 待填 |
 | P1 | 设计 Key 池与健康状态机，按失败类型（请求 / 凭证 / 配额 / 限流 / 上游 / 模型）分流，实现自动故障转移 | 单 Key 故障对客户端 0 感知；坏请求不污染池子 | ✅ 假上游 47 项全绿；真实中转站实测「坏 Key 401 → 自动换真 Key → 200」，坏请求前后状态快照一字未变 |
-| P2 | 实现基于路由组的跨模型降级，带能力闸门与降级可观测响应头 | 降级可追溯率 100% | 待填 |
+| P2 | 实现基于路由组的跨模型降级，带能力闸门与降级可观测响应头 | 降级可追溯率 100% | ✅ `group/` 展开 + 三种闸门 + `X-Fallback*` 三件套；MODEL_GONE 永久的才标记（临时抽风不误杀）；冒烟 58 项 |
 | P3 | 建立请求级 token 与成本归因，SQLite 下异步批量落库；同 jar 内实现 Java 原生托盘 | 成本与中转站账单误差 < 1% | 待填 |
 | P4 | 设计统一内部模型，实现 OpenAI Chat Completions / Responses / Anthropic Messages 三协议的入口与出口适配器（含流式事件、工具调用、reasoning），使 Codex、Claude Code 可运行在任意中转站模型上 | 适配器 6 个而非 6 条两两翻译；工具调用闭环 | 待填 |
 | P5 | 局域网访问控制（网关 Key、限额、管理面隔离）与工程化（CI、单测 70%+） | 三分钟从零到第一个请求 | 待填 |
@@ -1075,5 +1084,6 @@ Error                                 →   response.failed / error
 | 2026-12-05 | v1 | 初稿：P0–P5 路线、技术选型、核心概念与数据模型 |
 | 2026-12-05 | v2 | 定名 `carpet`、落位 `F:\carpet`；按本机实际重定环境（便携 JDK 21、不动全局配置、依赖进 `E:\maven\carpet`）；数据访问由 MyBatis 改为 `JdbcClient`；新增 D9–D12（网页形态、访问边界、接入方式、打包）；P0 加入网关 Key 与 DSH 接入验收；P4 改为 Responses 协议入口；新增 §3.5 UI 规范、§4.9–4.10、§5.4、§10 |
 | 2026-12-05 | v3 | 定下 GitHub 账号 / MIT / 暂不做 Docker；D9 改为「网页管理台 + Java 原生托盘」并新增 §3.6 托盘设计；D13 多协议翻译架构（统一内部模型，三协议六适配器），P4 重写；D4 定为自写迁移器，D5 核对完成（Boot 4.2.0 / Jackson 3）；新增 §2.5 助手写权限清单；局域网开关提前到 P0 可用并加入验收；P3 加入托盘；P5 去掉 Docker；P0 标注「骨架已写、尚未编译」进度 |
+| 2026-12-06 | v3.4 | **P2 完成**：`routing_group`/`routing_group_member`（V2 迁移）、`group/名字` 展开候选链、`GuardEvaluator`（requireTools / minContext / maxPriceRatio）、`MODEL_GONE` 区分永久与临时、`X-Fallback` 三件套 + 响应 `model` 改写、`no_usable_candidate` 503 明细。冒烟 47 → **58 项**（C1–C5）；单测 47 → **54**。另修：`start.cmd` 改为先把 jar 复制到 `data\run\carpet.jar` 再启动，否则运行中的 JVM 锁住 jar 会让 `build.cmd package` 失败 |
 | 2026-12-06 | v3.3 | **P1 完成**：`FailureClass`/分类器（状态码→错误码→关键词 + provider 重映射）、健康状态机与指数退避（30s→30min，位阶复用 `fail_streak`）、`priority`→健康档→`weight` 轮询、粘性路由（内存 TTL 30min）、`all_keys_failed` 503 摘要。冒烟 34 → **47 项**（B1–B8，`-Slow` 验 HALF_OPEN）。自测抓出两个设计错：① 冷却到期的 Key 排在最后 → 永远探不到活，等于永久废掉；② 粘性优先于探活（在测试里踩到，属刻意行为但要靠新会话触发）。另：冒烟现在会先探端口，避免连到正在用的实例 |
 | 2026-12-06 | v3.2 | **P0 收工**：10 条验收全过（含 DSH 接入实测）。新增 `GET /` 存活摘要与静态资源 404 收敛（`/favicon.ico` 回 204，不再打堆栈）；新增「模型名改写」修复（`provider/modelId` → 上游 `modelId`，否则中转站回 503）；冒烟涨到 34 项；记下 DSH 的 provider 必须有非空 `apiKey` 才会发请求 |

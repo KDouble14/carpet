@@ -118,6 +118,10 @@ const server = http.createServer(async (req, res) => {
   if (typeof body.model === 'string' && body.model.includes('/')) {
     return json(res, 400, errorBody(`unknown model: ${body.model}`, 'model_not_found', 'model'));
   }
+  // 「这个模型在上游已经没了」：P2 用来验证 MODEL_GONE → 标记不可用 → 降级到下一个成员
+  if (typeof body.model === 'string' && body.model.startsWith('gone')) {
+    return json(res, 404, errorBody(`The model \`${body.model}\` does not exist`, 'model_not_found', 'model'));
+  }
 
   const model = body.model ?? 'mock-model';
   const text = JSON.stringify(body.messages);

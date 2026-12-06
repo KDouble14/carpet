@@ -71,11 +71,17 @@ function New-Req([string]$Method, [string]$Url, [string]$Json, [hashtable]$Heade
 }
 function Fetch([string]$Url, [hashtable]$Headers = @{}) {
   $resp = $http.SendAsync((New-Req GET $Url $null $Headers)).GetAwaiter().GetResult()
-  [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+  [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult(); Headers = $resp.Headers }
 }
 function Post([string]$Url, [string]$Json, [hashtable]$Headers = @{}) {
   $resp = $http.SendAsync((New-Req POST $Url $Json $Headers)).GetAwaiter().GetResult()
-  [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+  [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult(); Headers = $resp.Headers }
+}
+# 取响应头（没有则返回 $null）：降级标记靠它证明
+function Header([object]$Resp, [string]$Name) {
+  $vals = $null
+  if ($Resp -and $Resp.Headers -and $Resp.Headers.TryGetValues($Name, [ref]$vals)) { return (@($vals) -join ',') }
+  return $null
 }
 # 流式请求：记录每一行到达的时刻（毫秒），用来证明是「逐块」而不是攒一批
 function Stream([string]$Url, [string]$Json) {
@@ -371,6 +377,48 @@ try {
   } else {
     Check 'B8  冷却到期的 HALF_OPEN 探活（需要等 30 秒，加 -Slow 才跑）' $true '(skipped)'
   }
+
+  # ================= P2：路由组 + 跨模型降级 =================
+  $r = Post "$base/api/admin/models" '{"providerId":"mock","modelId":"gone-model","displayName":"上游已下线"}'
+  $r = Post "$base/api/admin/models" '{"providerId":"mock","modelId":"no-tools","displayName":"不支持工具","supportsTools":false}'
+
+  # C1 首选能用 → 不许出现降级标记（否则等于天天误报）
+  $r = Post "$base/api/admin/routing-groups" '{"id":"ok","description":"首选可用","members":["mock/m1","mock/gone-model"]}'
+  Check 'C1a 建路由组 ok = [mock/m1, mock/gone-model] → 201' ($r.Status -eq 201) $r.Body
+  $r = Chat 'group/ok'
+  Check 'C1b 首选能用的组 → 200，且不带 X-Fallback 头' ($r.Status -eq 200 -and $null -eq (Header $r 'X-Fallback') -and (Json $r.Body).choices[0].message.content -eq '你好，我是假上游。')
+
+  # C2 首选模型在上游没了 → 自动降到下一个成员，并且说得出为什么
+  $r = Post "$base/api/admin/routing-groups" '{"id":"fb","description":"首选已下线","members":["mock/gone-model","mock/m1"]}'
+  $r = Chat 'group/fb'
+  $j = Json $r.Body
+  Check 'C2a 首选 MODEL_GONE → 200 降级成功，X-Fallback: 1' ($r.Status -eq 200 -and (Header $r 'X-Fallback') -eq '1')
+  Check 'C2b X-Fallback-Reason 是 model_gone' ((Header $r 'X-Fallback-Reason') -eq 'model_gone') (Header $r 'X-Fallback-Reason')
+  Check 'C2c X-Fallback-Chain 摊开了整条链' ((Header $r 'X-Fallback-Chain') -eq 'mock/gone-model > mock/m1') (Header $r 'X-Fallback-Chain')
+  Check 'C2d 响应里的 model = 实际使用的模型（不是请求的那个）' ($j.model -eq 'mock/m1') $j.model
+  $logP2 = Get-Content $log -Raw
+  Check 'C2e 日志记了「标记不可用」并说明换候选' ($logP2 -match 'mock/gone-model marked unavailable' -and $logP2 -match 'fallback mock/gone-model -> mock/m1')
+  $gone = ((Json (Fetch "$base/api/admin/models?providerId=mock").Body) | Where-Object { $_.id -eq 'mock/gone-model' })
+  Check 'C2f 该模型已被标记为不可用（持久化到库）' ($gone.available -eq $false)
+
+  # C3 组里唯一的成员不可用 → 503 + 原因，而不是含糊的 500
+  $r = Post "$base/api/admin/routing-groups" '{"id":"onlygone","members":["mock/gone-model"]}'
+  $r = Chat 'group/onlygone'
+  $j = Json $r.Body
+  Check 'C3  成员全不可用 → 503 no_usable_candidate，并说明是 unavailable' ($r.Status -eq 503 -and $j.error.code -eq 'no_usable_candidate' -and $r.Body -match 'unavailable')
+
+  # C4 闸门：不支持工具调用的模型不许降到这里
+  $r = Post "$base/api/admin/routing-groups" '{"id":"tguard","requireTools":true,"members":["mock/m1","mock/no-tools"]}'
+  $r = Chat 'group/tguard'
+  $logP2b = Get-Content $log -Raw
+  Check 'C4a 带 requireTools 的组 → 200 走首选，且链里只有 1 个候选（no-tools 被闸门挡掉）' ($r.Status -eq 200 -and $logP2b -match 'group tguard -> \[mock/m1\] \(skipped: 1\)')
+  $r = Post "$base/api/admin/routing-groups" '{"id":"tdead","requireTools":true,"members":["mock/no-tools"]}'
+  $r = Chat 'group/tdead'
+  Check 'C4b 唯一成员不支持工具 → 503 no_usable_candidate，原因是 guard: tools' ($r.Status -eq 503 -and $r.Body -match 'guard: model does not support tool')
+
+  # C5 组名写错 → 404，别当 500
+  $r = Chat 'group/nope'
+  Check 'C5  组不存在 → 404 group_not_found' ($r.Status -eq 404 -and (Json $r.Body).error.code -eq 'group_not_found')
 
   # B7 状态落库：重启后禁用的 Key 必须还是禁用（否则重启即「全部复活」，把问题掩盖掉）
   $disabledBefore = (KeyByName 'pool' 'k1-bad').health
