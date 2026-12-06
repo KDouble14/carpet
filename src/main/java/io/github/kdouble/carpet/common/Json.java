@@ -36,6 +36,13 @@ public final class Json {
     return MAPPER.readValue(json, MAPPER.getTypeFactory().constructCollectionType(List.class, String.class));
   }
 
+  /** 读成 String→String 的小映射（如 provider.error_remap）。 */
+  public static java.util.Map<String, String> readStringMap(String json) {
+    if (json == null || json.isBlank()) return java.util.Map.of();
+    return MAPPER.readValue(json,
+        MAPPER.getTypeFactory().constructMapType(java.util.Map.class, String.class, String.class));
+  }
+
   /**
    * 把请求体里的 model 换成上游认识的名字，其余字段原样保留。
    * <p>为什么必须有这一步：carpet 对外的模型名是 {@code provider/modelId}（如 {@code xf/deepseek-v4-pro}），

@@ -1,17 +1,19 @@
 ﻿<#
 .SYNOPSIS
-  P0 冒烟测试：起一个假的 OpenAI 上游 + carpet，逐条验证 docs/PLAN.md §6 P0 的验收项。
+  冒烟测试：起一个假 OpenAI 上游 + carpet，逐条验证 docs/PLAN.md 里 P0/P1 的验收项。
   不需要真实中转站，不碰你的 data 目录（用临时目录），跑完自动清理。
 
 .EXAMPLE
-  pwsh tools\smoke.ps1
-  pwsh tools\smoke.ps1 -Port 8899 -MockPort 9911
+  powershell -ExecutionPolicy Bypass -File tools\smoke.ps1
+  powershell -ExecutionPolicy Bypass -File tools\smoke.ps1 -Port 8899 -MockPort 9911
+  powershell -ExecutionPolicy Bypass -File tools\smoke.ps1 -Slow     # 多等 31 秒，验证冷却到期的 HALF_OPEN 探活
 #>
 param(
   [string]$Jar = 'target\carpet-0.1.0-SNAPSHOT.jar',
   [int]$Port = 8787,
   [int]$MockPort = 9901,
-  [string]$JavaHome = 'E:\java\jdk-21'
+  [string]$JavaHome = 'E:\java\jdk-21',
+  [switch]$Slow
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +29,16 @@ New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 $log = Join-Path $dataDir 'logs\carpet.log'
 $base = "http://127.0.0.1:$Port"
 $mock = "http://127.0.0.1:$MockPort/v1"
+
+# 端口被占就立刻说清楚：否则会连着别人（比如你自己正在用的 carpet）跑，结果全是假失败。
+foreach ($target in @(@{ Port = $Port; What = 'carpet' }, @{ Port = $MockPort; What = '假上游' })) {
+  $probe = [System.Net.Sockets.TcpClient]::new()
+  $busy = $false
+  try { $probe.Connect('127.0.0.1', $target.Port); $busy = $true } catch { } finally { $probe.Close() }
+  if ($busy) {
+    throw "$($target.What) 的端口 $($target.Port) 已被占用：先关掉正在跑的实例，或用 -Port / -MockPort 换一个端口。"
+  }
+}
 
 $script:results = [System.Collections.Generic.List[object]]::new()
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
@@ -233,7 +245,7 @@ try {
   $r = Post "$base/v1/chat/completions" '{"model":"mock/m1","messages":[]}'
   Check '上游 400（messages 为空）→ 状态码与错误体原样透传' ($r.Status -eq 400 -and (Json $r.Body).error.code -eq 'empty_array')
   $r = Chat 'mockbad/m1'
-  Check '上游 401（坏 Key）→ 状态码与错误体原样透传' ($r.Status -eq 401 -and (Json $r.Body).error.code -eq 'invalid_api_key')
+  Check 'P1 单 Key 坏掉（上游 401）→ 503 all_keys_failed，并标明 CREDENTIAL' ($r.Status -eq 503 -and (Json $r.Body).error.code -eq 'all_keys_failed' -and $r.Body -match 'CREDENTIAL')
   $r = Post "$base/v1/chat/completions" '{"model":"mock/m1","messages":'
   Check '非法 JSON → 400 malformed_json' ($r.Status -eq 400 -and (Json $r.Body).error.code -eq 'malformed_json')
   $r = Post "$base/v1/chat/completions" '{"messages":[{"role":"user","content":"hi"}]}'
@@ -252,6 +264,123 @@ try {
     if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'client_disconnected' -Quiet)) { $seen = $true; break }
   }
   Check 'A4  客户端中断（RST）→ 网关写失败，日志出现 client_disconnected' ($sawData -and $seen) ("sawData=$sawData {0:N1}s" -f ((Get-Date) - $t0).TotalSeconds)
+
+  # ================= P1：多 Key 池 / 故障转移 / 健康状态机 =================
+  function NewProvider([string]$Id, [string]$Name) {
+    $r = Post "$base/api/admin/providers" (@{ id = $Id; name = $Name; baseUrl = $mock } | ConvertTo-Json -Compress)
+    if ($r.Status -ne 201) { throw "create provider $Id failed: HTTP $($r.Status) $($r.Body)" }
+  }
+  function NewKey([string]$Provider, [string]$Name, [string]$Secret, [int]$Priority) {
+    $json = (@{ providerId = $Provider; name = $Name; secret = $Secret; priority = $Priority } | ConvertTo-Json -Compress)
+    $r = Post "$base/api/admin/provider-keys" $json
+    if ($r.Status -ne 201) { throw "create key $Name failed: HTTP $($r.Status) $($r.Body)" }
+  }
+  function NewModel([string]$Provider, [string]$ModelId) {
+    $r = Post "$base/api/admin/models" (@{ providerId = $Provider; modelId = $ModelId } | ConvertTo-Json -Compress)
+    if ($r.Status -ne 201) { throw "create model $Provider/$ModelId failed: HTTP $($r.Status) $($r.Body)" }
+  }
+  function KeysOf([string]$Provider) { @((Json (Fetch "$base/api/admin/provider-keys?providerId=$Provider").Body)) }
+  function KeyByName([string]$Provider, [string]$Name) { (KeysOf $Provider) | Where-Object { $_.name -eq $Name } }
+  function Snapshot([string]$Provider) {
+    ((KeysOf $Provider) | Sort-Object name | ForEach-Object { "$($_.name)=$($_.health)/$($_.failStreak)" }) -join ' '
+  }
+
+  # B1 换 Key：第 1 把坏的，第 2 把好的，客户端无感
+  NewProvider 'pool' 'Key 池'
+  NewKey 'pool' 'k1-bad' 'bad2-key' 0
+  NewKey 'pool' 'k2-good' 'good-key-2' 1
+  NewModel 'pool' 'm1'
+  $r = Chat 'pool/m1'
+  Check 'B1  第 1 把 Key 401 → 自动换第 2 把，客户端照样拿到 200 + 正常内容' ($r.Status -eq 200 -and (Json $r.Body).choices[0].message.content -eq '你好，我是假上游。')
+  $k1 = KeyByName 'pool' 'k1-bad'
+  $k2 = KeyByName 'pool' 'k2-good'
+  Check 'B1b 坏 Key 被禁用，原因记为 CREDENTIAL' ($k1.health -eq 'DISABLED' -and $k1.disabledReason -eq 'CREDENTIAL' -and $k1.failStreak -ge 1) "health=$($k1.health) reason=$($k1.disabledReason) streak=$($k1.failStreak)"
+  Check 'B1c 好 Key 仍是 HEALTHY（没被连坐）' ($k2.health -eq 'HEALTHY')
+  $logP1 = if (Test-Path $log) { Get-Content $log -Raw } else { '' }
+  Check 'B1d 日志写明 key#1 CREDENTIAL -> disabled，随后 key#2 ok' ($logP1 -match 'key#1 CREDENTIAL -> disabled' -and $logP1 -match 'key#2 ok')
+
+  # B2 不误伤（最重要的一条）：坏请求必须原样返回，且所有 Key 的状态一字不动
+  $before = Snapshot 'pool'
+  $r = Post "$base/v1/chat/completions" '{"model":"pool/m1","messages":[]}'
+  $after = Snapshot 'pool'
+  Check 'B2  坏请求（messages 为空）→ 400 原样透传，且所有 Key 的健康状态一字未变' ($r.Status -eq 400 -and (Json $r.Body).error.code -eq 'empty_array' -and $before -eq $after) "before=[$before] after=[$after]"
+
+  # B3 全灭：两把都坏，503 且逐条说清各自怎么挂的
+  NewProvider 'dead' '全坏'
+  NewKey 'dead' 'd1-401' 'bad-key-a' 0
+  NewKey 'dead' 'd2-quota' 'quota-key' 1
+  NewModel 'dead' 'm1'
+  $r = Chat 'dead/m1'
+  $j = Json $r.Body
+  Check 'B3  两把 Key 全挂 → 503 all_keys_failed，逐条列出 CREDENTIAL 与 QUOTA' ($r.Status -eq 503 -and $j.error.code -eq 'all_keys_failed' -and @($j.error.details).Count -eq 2 -and $r.Body -match 'CREDENTIAL' -and $r.Body -match 'QUOTA')
+
+  # B4 冷却：429 让这把 Key 凉 30 秒，且冷却期内不再被选
+  NewProvider 'rl' '限流'
+  NewKey 'rl' 'r1-limit' 'ratelimit-key' 0
+  NewKey 'rl' 'r2-good' 'good-key-3' 1
+  NewModel 'rl' 'm1'
+  $r = Chat 'rl/m1'
+  $r1 = KeyByName 'rl' 'r1-limit'
+  $cd = if ($r1.disabledUntil) { [int64](($r1.disabledUntil - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000) } else { -1 }
+  Check 'B4  429 → 降级 + 约 30 秒冷却，这一轮自动换 Key 成功' ($r.Status -eq 200 -and $r1.health -eq 'DEGRADED' -and $cd -ge 25 -and $cd -le 35) "health=$($r1.health) cooldown=${cd}s"
+  $streakBefore = $r1.failStreak
+  $r = Chat 'rl/m1'
+  $r1b = KeyByName 'rl' 'r1-limit'
+  Check 'B4b 冷却期内不会再试它（failStreak 没涨）' ($r.Status -eq 200 -and $r1b.failStreak -eq $streakBefore) "streak=$($r1b.failStreak)/$streakBefore"
+
+  # B5 上游 5xx：换 Key 重试，坏的那把只降级不禁用
+  NewProvider 'flaky' '上游 5xx'
+  NewKey 'flaky' 'f1-500' 'server-key' 0
+  NewKey 'flaky' 'f2-good' 'good-key-4' 1
+  NewModel 'flaky' 'm1'
+  $r = Chat 'flaky/m1'
+  $f1 = KeyByName 'flaky' 'f1-500'
+  Check 'B5  上游 500 → 换 Key 重试成功，那把只降级（DEGRADED）不禁用' ($r.Status -eq 200 -and $f1.health -eq 'DEGRADED' -and $f1.failStreak -ge 1) "health=$($f1.health) streak=$($f1.failStreak)"
+
+  # B6 粘性：同一会话连发 12 次，应该只落在同一把 Key 上（prompt cache 才命中，钱才省得下来）
+  NewProvider 'sticky' '粘性'
+  NewKey 'sticky' 's1' 'good-key-5' 0
+  NewKey 'sticky' 's2' 'good-key-6' 0
+  NewModel 'sticky' 'm1'
+  $lastStatus = 0
+  foreach ($i in 1..12) {
+    $r = Post "$base/v1/chat/completions" '{"model":"sticky/m1","user":"session-42","messages":[{"role":"user","content":"hi"}]}'
+    $lastStatus = $r.Status
+  }
+  $logP1b = Get-Content $log -Raw
+  $usedKeys = @([regex]::Matches($logP1b, 'key#(\d+) ok \([^)]*\) sticky/m1') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+  Check 'B6  同一会话连发 12 次 → 只用了一把 Key（粘性生效）' ($lastStatus -eq 200 -and $usedKeys.Count -eq 1) ("用过的 key# " + ($usedKeys -join ','))
+
+  # B8 冷却到期 → HALF_OPEN 探活 → 恢复 HEALTHY（要真等 30 秒，用 -Slow 开启）
+  if ($Slow) {
+    NewProvider 'cool' '冷却恢复'
+    NewKey 'cool' 'c1-once' 'quota-once-key' 0
+    NewKey 'cool' 'c2-good' 'good-key-7' 1
+    NewModel 'cool' 'm1'
+    $r1 = Chat 'cool/m1'
+    $c1 = KeyByName 'cool' 'c1-once'
+    $cd = if ($c1.disabledUntil) { [int64](($c1.disabledUntil - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000) } else { -1 }
+    Check 'B8a 第一次 402 → 该 Key 被禁用（冷却中），请求改由第 2 把完成' ($r1.Status -eq 200 -and $c1.health -eq 'DISABLED' -and $cd -ge 25) "health=$($c1.health) cooldown=${cd}s"
+    Write-Host '  …… 等 31 秒让冷却过期（-Slow）' -ForegroundColor DarkGray
+    Start-Sleep -Seconds 31
+    # 必须换一个会话：上一个会话还粘在健康的 c2 上（粘性优先于探活），不会回头看 c1。
+    $r2 = Post "$base/v1/chat/completions" '{"model":"cool/m1","user":"probe-session","messages":[{"role":"user","content":"hi"}]}'
+    $c1b = KeyByName 'cool' 'c1-once'
+    $logSlow = Get-Content $log -Raw
+    Check 'B8b 冷却到期 → 半开探活成功 → 回到 HEALTHY，失败计数清零' ($r2.Status -eq 200 -and $c1b.health -eq 'HEALTHY' -and $c1b.failStreak -eq 0 -and $logSlow -match 'cooldown expired -> HALF_OPEN probe') "health=$($c1b.health) streak=$($c1b.failStreak)"
+  } else {
+    Check 'B8  冷却到期的 HALF_OPEN 探活（需要等 30 秒，加 -Slow 才跑）' $true '(skipped)'
+  }
+
+  # B7 状态落库：重启后禁用的 Key 必须还是禁用（否则重启即「全部复活」，把问题掩盖掉）
+  $disabledBefore = (KeyByName 'pool' 'k1-bad').health
+  Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800
+  $appProc = Start-Process -FilePath $java -ArgumentList @('-jar', "`"$JarPath`"") -WorkingDirectory $root -PassThru -WindowStyle Hidden
+  $up = $false
+  foreach ($i in 1..60) { Start-Sleep -Milliseconds 500; try { if ((Fetch "$base/v1/models").Status -eq 200) { $up = $true; break } } catch { } }
+  $disabledAfter = (KeyByName 'pool' 'k1-bad').health
+  Check 'B7  重启后禁用的 Key 仍是 DISABLED（状态在库里，不是内存态）' ($up -and $disabledBefore -eq 'DISABLED' -and $disabledAfter -eq 'DISABLED') "before=$disabledBefore after=$disabledAfter"
 
   # ---------- 数据库里没有明文 ----------
   Start-Sleep -Milliseconds 800

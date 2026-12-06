@@ -2,18 +2,36 @@
 // 用法：node tools/mock-upstream.mjs [port]      默认 9901，只监听 127.0.0.1
 //
 // 行为约定（smoke.ps1 依赖这些）：
-//   Authorization: Bearer good-key            → 正常
-//   其它任何 Key                                → 401 invalid_api_key
-//   body.messages 为空数组                      → 400 empty_array（模拟「请求本身有问题」）
-//   body.model 里带 '/'                         → 400 model_not_found（真实中转站不认 provider/model 前缀）
-//   body.stream === true                       → text/event-stream，每 200ms 一块，共 6 块后 [DONE]
-//   流式且某条 content 含 "abort"               → 发 3 块后直接断开连接（模拟上游中途挂掉）
-//   GET /v1/models                             → 模型列表
+//   Key = good-key / good-key-2 … good-key-6     → 正常
+//   Key = ratelimit-key                          → 429 rate_limit_exceeded（带 Retry-After）
+//   Key = quota-key                              → 402 insufficient_quota
+//   Key = server-key                             → 500 internal_error
+//   Key = quota-once-key                         → 第一次 402，之后正常（验证 HALF_OPEN 探活恢复）
+//   其它任何 Key                                  → 401 invalid_api_key
+//   body.messages 为空数组                        → 400 empty_array（模拟「请求本身有问题」）
+//   body.model 里带 '/'                           → 400 model_not_found（真实中转站不认 provider/model 前缀）
+//   body.stream === true                         → text/event-stream，每 200ms 一块，共 6 块后 [DONE]
+//   流式且某条 content 含 "abort"                 → 发 3 块后直接断开连接（模拟上游中途挂掉）
+//   GET /v1/models                               → 模型列表
+//
+// ⚠️ 这个假上游要「刻薄」：越像真实中转站越好。P0 就是被「太好说话的假上游」掩盖了一个真 bug
+// （网关没把 provider/modelId 改写成 modelId，真机 503，假上游却放行）。
 import http from 'node:http';
 
 const port = Number(process.argv[2] ?? 9901);
-const GOOD_KEY = 'good-key';
 const PIECES = ['你', '好', '，', '我是', '假上游', '。'];
+
+/** 这些 Key 一切正常（不同 provider 下各用一把，避免指纹去重冲突）。 */
+const VALID = new Set(['good-key', 'good-key-2', 'good-key-3', 'good-key-4', 'good-key-5', 'good-key-6', 'good-key-7']);
+/** 故障 Key：用来驱动网关的故障分类与健康状态机。 */
+const FAULTS = new Map([
+  ['ratelimit-key', 'ratelimit'],
+  ['quota-key', 'quota'],
+  ['server-key', 'server'],
+  // 只在第一次请求上余额不足，之后正常：用来验证「冷却到期 → HALF_OPEN 探活 → 回到 HEALTHY」
+  ['quota-once-key', 'quota-once'],
+]);
+const quotaOnceUsed = new Set();
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -24,9 +42,9 @@ function readBody(req) {
   });
 }
 
-function json(res, status, obj) {
+function json(res, status, obj, extraHeaders = {}) {
   const s = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(s) });
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(s), ...extraHeaders });
   res.end(s);
 }
 
@@ -63,7 +81,26 @@ const server = http.createServer(async (req, res) => {
   if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
     return json(res, 404, errorBody(`Not found: ${req.url}`, null));
   }
-  if (req.headers.authorization !== `Bearer ${GOOD_KEY}`) {
+
+  // ---------- 认证与故障注入（先于 body 解析：Key 不对就不该走到解析逻辑） ----------
+  const key = (req.headers.authorization ?? '').replace(/^Bearer\s+/, '');
+  switch (FAULTS.get(key)) {
+    case 'ratelimit':
+      return json(res, 429, errorBody('Rate limit reached for requests', 'rate_limit_exceeded'), { 'Retry-After': '1' });
+    case 'quota':
+      return json(res, 402, errorBody('You exceeded your current quota (余额不足)', 'insufficient_quota'));
+    case 'quota-once':
+      if (!quotaOnceUsed.has(key)) {
+        quotaOnceUsed.add(key);
+        return json(res, 402, errorBody('You exceeded your current quota (余额不足)', 'insufficient_quota'));
+      }
+      break;
+    case 'server':
+      return json(res, 500, errorBody('upstream internal error', 'internal_error'));
+    default:
+      break;
+  }
+  if (!VALID.has(key) && !FAULTS.has(key)) {
     return json(res, 401, errorBody('Incorrect API key provided', 'invalid_api_key'));
   }
 
@@ -114,5 +151,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(port, '127.0.0.1', () => {
-  console.log(`mock upstream: http://127.0.0.1:${port}/v1  (key: ${GOOD_KEY})`);
+  console.log(`mock upstream: http://127.0.0.1:${port}/v1  (keys: good-key, good-key-2..6; faults: ratelimit-key/quota-key/server-key)`);
 });

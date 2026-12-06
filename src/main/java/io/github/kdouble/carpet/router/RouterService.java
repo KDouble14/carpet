@@ -1,0 +1,173 @@
+package io.github.kdouble.carpet.router;
+
+import io.github.kdouble.carpet.common.ApiException;
+import io.github.kdouble.carpet.common.Json;
+import io.github.kdouble.carpet.provider.ProviderClient;
+import io.github.kdouble.carpet.provider.UpstreamResponse;
+import io.github.kdouble.carpet.store.entity.ModelRow;
+import io.github.kdouble.carpet.store.entity.Provider;
+import io.github.kdouble.carpet.store.entity.ProviderKey;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+/**
+ * 路由核心（PLAN §4.3 分流决策表）。**所有入口都必须走这里**，不许出现第二套路由逻辑。
+ * <p>循环语义：
+ * <pre>
+ * for candidate in 候选链:                       # P1 只有 1 个；P2 起是多模型降级链
+ *     for key in 该 provider 的可用 Key:
+ *         result = call(candidate, key)
+ *         SUCCESS          -> 返回
+ *         CREDENTIAL/QUOTA -> 禁用这把 Key，换下一把
+ *         RATE_LIMIT       -> 降级 + 短冷却，换下一把
+ *         UPSTREAM         -> 降级，换下一把
+ *         REQUEST / MODEL_GONE / CONTEXT_OVERFLOW -> 原样回给客户端，**不重试**
+ * return 503 + 每个 Key 的失败摘要
+ * </pre>
+ * <p>「不重试」那三类是硬约束：把坏请求重试一遍，会把池子里所有 Key 依次打到禁用，
+ * 一次恶意或写错的请求就能让全站瘫痪。
+ */
+@Component
+public class RouterService {
+  private static final Logger log = LoggerFactory.getLogger(RouterService.class);
+  private static final int ERROR_BODY_LIMIT = 64 * 1024;
+
+  public record Candidate(ModelRow model, Provider provider) {}
+
+  /** 一次失败的记录，用于「全灭」时向客户端交代每个 Key 各自怎么挂的。 */
+  public record Failure(int keyIndex, String keyHint, FailureClass failureClass, int status, String reason) {}
+
+  /**
+   * 路由结果，三种形态：
+   * <ul>
+   *   <li>流式成功：{@code upstream} 有值、{@code body} 为 null，调用方从 {@code upstream.body()} 搬字节</li>
+   *   <li>缓冲成功或终态错误：{@code body} 有值（状态见 {@code upstream.status()}）</li>
+   *   <li>全灭：{@code exhausted()} 为 true，调用方据此回 503 + {@code failures}</li>
+   * </ul>
+   */
+  public record Outcome(UpstreamResponse upstream, byte[] body, ModelRow model, ProviderKey key, int keyIndex,
+                        List<Failure> failures) {
+    public boolean exhausted() {
+      return upstream == null && body == null;
+    }
+
+    public int status() {
+      return upstream == null ? 503 : upstream.status();
+    }
+  }
+
+  private final KeySelector keySelector;
+  private final KeyHealthService keyHealth;
+  private final StickyRouter sticky;
+  private final FailureClassifier classifier;
+  private final ProviderClient providerClient;
+
+  public RouterService(KeySelector keySelector, KeyHealthService keyHealth, StickyRouter sticky,
+                       FailureClassifier classifier, ProviderClient providerClient) {
+    this.keySelector = keySelector;
+    this.keyHealth = keyHealth;
+    this.sticky = sticky;
+    this.classifier = classifier;
+    this.providerClient = providerClient;
+  }
+
+  public Outcome chat(String traceId, String sessionId, String requestedModel, List<Candidate> chain,
+                      byte[] body, boolean stream) {
+    List<Failure> failures = new ArrayList<>();
+    ModelRow firstModel = chain.isEmpty() ? null : chain.get(0).model();
+
+    for (Candidate candidate : chain) {
+      ModelRow model = candidate.model();
+      Provider provider = candidate.provider();
+      Map<String, FailureClass> remap = FailureClassifier.parseRemap(provider.errorRemap());
+      byte[] upstreamBody = Json.withModel(body, model.modelId());
+      if (!model.modelId().equals(requestedModel)) {
+        log.info("[{}] upstream model name: {} -> {}", traceId, requestedModel, model.modelId());
+      }
+
+      Set<String> tried = new HashSet<>();
+      int index = 0;
+      while (true) {
+        KeySelector.Selected selected = keySelector.pick(provider.id(), sessionId, tried);
+        if (selected == null) break;
+        ProviderKey key = selected.key();
+        index++;
+        tried.add(key.id());
+
+        UpstreamResponse up;
+        try {
+          up = providerClient.chat(provider.baseUrl(), selected.secret(), upstreamBody, stream);
+        } catch (ApiException e) {
+          // 连不上 / 读超时：归 UPSTREAM，换下一把 Key 再试（这类失败通常与 Key 无关，但换一个出口经常就好了）
+          keyHealth.failure(key, FailureClass.UPSTREAM);
+          sticky.forgetKey(key.id());
+          failures.add(new Failure(index, key.hint(), FailureClass.UPSTREAM, 502, safeMessage(e)));
+          log.warn("[{}] key#{} UPSTREAM -> degraded ({}), trying next", traceId, index, safeMessage(e));
+          continue;
+        } finally {
+          keySelector.releaseProbe(key.id());
+        }
+
+        // ---------- 成功 ----------
+        if (up.status() >= 200 && up.status() < 300) {
+          keyHealth.success(key);
+          sticky.bind(sessionId, key.id());
+          log.info("[{}] key#{} ok ({}) {}", traceId, index, key.hint(), model.id());
+          return new Outcome(up, null, model, key, index, failures);
+        }
+
+        // ---------- 失败：分类 ----------
+        byte[] err = readErrorBody(up.body());
+        FailureClass cls = classifier.classify(up.status(), err, remap);
+        if (cls == null) cls = FailureClass.UPSTREAM;
+
+        if (!cls.blamesKey()) {
+          // REQUEST / MODEL_GONE / CONTEXT_OVERFLOW：重试没有意义，原样回给客户端
+          log.warn("[{}] upstream {} for {} -> {} (not retried): {}", traceId, up.status(), model.id(), cls,
+              preview(err));
+          return new Outcome(new UpstreamResponse(up.status(), up.contentType(), null), err, model, key, index,
+              failures);
+        }
+
+        ProviderKey after = keyHealth.failure(key, cls);
+        if (ProviderKey.DISABLED.equals(after.health())) sticky.forgetKey(key.id());
+        failures.add(new Failure(index, key.hint(), cls, up.status(), preview(err)));
+        log.warn("[{}] key#{} {} -> {} ({}), trying next", traceId, index, cls,
+            ProviderKey.DISABLED.equals(after.health()) ? "disabled" : "degraded", key.hint());
+      }
+
+      // 这个模型的 Key 都试过了：P1 只有一个候选，走到这里就是全灭；P2 起会在这里换下一个模型
+      log.warn("[{}] no usable key left for {} ({} attempts failed)", traceId, model.id(), failures.size());
+    }
+    return new Outcome(null, null, firstModel, null, 0, failures);
+  }
+
+  private static byte[] readErrorBody(InputStream in) {
+    try (InputStream stream = in) {
+      byte[] all = stream.readNBytes(ERROR_BODY_LIMIT);
+      return all;
+    } catch (IOException e) {
+      return new byte[0];
+    }
+  }
+
+  private static String safeMessage(ApiException e) {
+    String m = e.getMessage();
+    return m == null || m.isBlank() ? e.getClass().getSimpleName() : m;
+  }
+
+  static String preview(byte[] bytes) {
+    if (bytes == null || bytes.length == 0) return "<empty>";
+    String s = new String(bytes, StandardCharsets.UTF_8).replace('\n', ' ');
+    return s.length() > 300 ? s.substring(0, 300) + "…" : s;
+  }
+}

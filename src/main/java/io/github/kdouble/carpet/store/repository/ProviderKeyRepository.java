@@ -68,6 +68,41 @@ public class ProviderKeyRepository {
     db.sql("DELETE FROM provider_key WHERE id = :id").param("id", id).update();
   }
 
+  /**
+   * 记一次失败：{@code fail_streak} 在 SQL 里自增，避免并发下「读-加-写」丢计数（PLAN §P1）。
+   * 状态、冷却时间由调用方按状态机算好传进来。
+   */
+  public void recordFailure(String id, String health, Long disabledUntil, String disabledReason, long now) {
+    db.sql("""
+        UPDATE provider_key
+           SET fail_streak = fail_streak + 1, health = :health, disabled_until = :until,
+               disabled_reason = :reason, updated_at = :now
+         WHERE id = :id
+        """)
+        .param("health", health).param("until", disabledUntil).param("reason", disabledReason)
+        .param("now", now).param("id", id).update();
+  }
+
+  /** 记一次成功：清零，回到 HEALTHY。 */
+  public void clearFailure(String id, long now) {
+    db.sql("""
+        UPDATE provider_key
+           SET health = 'HEALTHY', fail_streak = 0, disabled_until = NULL, disabled_reason = NULL, updated_at = :now
+         WHERE id = :id
+        """).param("now", now).param("id", id).update();
+  }
+
+  /** 记录「刚用过」，供管理台看活跃度。 */
+  public void touch(String id, long now) {
+    db.sql("UPDATE provider_key SET last_used_at = :now WHERE id = :id").param("now", now).param("id", id).update();
+  }
+
+  /** 冷却到期、开始探活：状态标成 HALF_OPEN（不改 fail_streak，探活结果会决定它的去向）。 */
+  public void markHalfOpen(String id, long now) {
+    db.sql("UPDATE provider_key SET health = 'HALF_OPEN', updated_at = :now WHERE id = :id AND health = 'DISABLED'")
+        .param("now", now).param("id", id).update();
+  }
+
   private static MapSqlParameterSource source(ProviderKey k) {
     return new MapSqlParameterSource()
         .addValue("id", k.id())

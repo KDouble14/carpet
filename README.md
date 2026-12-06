@@ -55,14 +55,20 @@ java -jar target/carpet-0.1.0-SNAPSHOT.jar
 ## 自测（不需要真实中转站，也不花你的额度）
 
 ```powershell
-# 起一个假的 OpenAI 上游 + 一个临时数据目录的 carpet，把验收项逐条跑一遍
+# 起一个假的 OpenAI 上游 + 一个临时数据目录的 carpet，把验收项逐条跑一遍（先关掉正在运行的 carpet，它会占 8787）
 powershell -ExecutionPolicy Bypass -File tools\smoke.ps1
+
+# 多加 31 秒，验证「冷却到期 → HALF_OPEN 探活 → 回到 HEALTHY」
+powershell -ExecutionPolicy Bypass -File tools\smoke.ps1 -Slow
 ```
 
-31 项检查覆盖：非流式 / 流式透传、是否真的逐块到达、客户端中断、上游断流、错误原样透传、网关 Key、
-管理面隔离（Host / Origin / 局域网）、局域网三态、密钥加密入库、日志里的 `trace_id`。
+47 项检查覆盖：非流式 / 流式透传、是否真的逐块到达、客户端中断、上游断流、错误原样透传、网关 Key、
+管理面隔离（Host / Origin / 局域网）、局域网三态、密钥加密入库、日志里的 `trace_id`，
+以及 **Key 池故障转移**：坏 Key 自动换、坏请求不误伤（状态快照前后一致）、全灭 503 摘要、
+429 冷却 30 秒、冷却到期半开探活恢复、重启后禁用状态保持、同会话粘在同一把 Key 上。
 
-脚本用**临时数据目录**，跑完自动清理，不碰你的 `data/`；也不需要真 Key——假上游（`tools/mock-upstream.mjs`，零依赖）只认 `good-key`。
+脚本用**临时数据目录**，跑完自动清理，不碰你的 `data/`；也不需要真 Key——假上游（`tools/mock-upstream.mjs`，零依赖）
+认 `good-key`/`good-key-2`…，另备 `ratelimit-key` / `quota-key` / `server-key` / `quota-once-key` 四种故障 Key。
 
 > `tools/smoke.ps1` 存成 UTF-8 **with BOM**：Windows PowerShell 5.1 读无 BOM 的脚本会按 GBK 解码，中文注释会把语法搞坏。
 
