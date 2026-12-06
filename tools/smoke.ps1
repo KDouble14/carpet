@@ -160,6 +160,14 @@ try {
   }
   Write-Host "carpet is up.`n"
 
+  # ---------- 存活探针 ----------
+  $r = Fetch "$base/"
+  Check 'A0  根路径 → 200 + 状态 JSON（浏览器里能直接看）' ($r.Status -eq 200 -and (Json $r.Body).ok -eq $true -and (Json $r.Body).name -eq 'carpet')
+  $r = Fetch "$base/favicon.ico"
+  Check 'A0b /favicon.ico → 204（浏览器每次都会要，别打成 500）' ($r.Status -eq 204)
+  $r = Fetch "$base/nope"
+  Check 'A0c 未知路径 → 404 not_found，不打堆栈' ($r.Status -eq 404 -and (Json $r.Body).error.code -eq 'not_found')
+
   # ---------- 空库 ----------
   $r = Fetch "$base/v1/models"
   Check 'A1  GET /v1/models 返回 OpenAI 列表（空库 → data 为空）' ($r.Status -eq 200 -and (Json $r.Body).object -eq 'list' -and @((Json $r.Body).data).Count -eq 0)

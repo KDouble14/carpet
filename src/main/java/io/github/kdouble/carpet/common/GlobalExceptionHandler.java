@@ -8,6 +8,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 /** 所有接口抛出的异常在这里统一成 OpenAI 风格的错误体。 */
 @RestControllerAdvice
@@ -29,6 +30,14 @@ public class GlobalExceptionHandler {
   public void clientGone(IOException e) {
     // 多半是客户端断开（流式输出写到一半）。响应已提交，不做任何事。
     log.debug("I/O while writing response: {}", e.toString());
+  }
+
+  @ExceptionHandler(NoResourceFoundException.class)
+  public ResponseEntity<ApiError> noResource(NoResourceFoundException e) {
+    // 浏览器顺带请求 /favicon.ico 这类静态资源时走到这里。这是客户端找错东西，
+    // 不是服务端故障：按 404 回，且不要打堆栈（否则日志里全是红字噪音）。
+    return ResponseEntity.status(HttpStatus.NOT_FOUND)
+        .body(ApiError.of("invalid_request_error", "not_found", "No such endpoint: " + e.getResourcePath()));
   }
 
   @ExceptionHandler(Exception.class)
