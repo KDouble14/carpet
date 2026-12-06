@@ -303,7 +303,8 @@ tools\
 └── smoke.ps1           # P0 冒烟测试：起假上游 + carpet，逐条跑 P0 验收；用临时数据目录，跑完自动清理
 ```
 
-`pwsh tools\smoke.ps1` 全绿 = P0 验收 1–7、9 通过（第 8 条 DSH 接入要你手动做一次）。假上游的 Key 固定是 `good-key`，任何别的 Key 返回 401。
+`powershell -ExecutionPolicy Bypass -File tools\smoke.ps1` 全绿 = 34 项检查通过（P0 验收 1–7、9；第 8 条 DSH 接入已实测完成）。
+假上游的 Key 固定是 `good-key`，任何别的 Key 返回 401；它还会像真实中转站一样拒绝带 `/` 的模型名。
 
 ### 2.5 助手需要的写权限（给 DSH 授权用）
 
@@ -748,7 +749,7 @@ groups:
 ① **假上游线**（`tools\mock-upstream.mjs`，不碰真 Key）：流式首尾间隔 1201ms 证明逐块、客户端 RST 后 **0.7 秒**记到 `client_disconnected`、
 上游断流回 `event: error`、错误体原样透传（400 / 401）、密钥库里查不到明文、局域网三态（无 Key 401 / 有 Key 200 / 管理面 403）。
 ② **真实中转站线**（`https://llmapi.xfcxb.com/v1`）：非流式 **799ms** 返回 `carpet ok`；流式 **79 个 data 块**、首块 330ms / 末块 532ms、`[DONE]` 齐全。
-**只剩验收第 8 条（你手动在 DSH 里改 baseURL）**。
+**P0 全部 10 条验收通过**（第 8 条 DSH 接入已实测对话成功）。
 
 **功能清单**
 
@@ -775,9 +776,9 @@ groups:
 5. [x] 错误模型名 → 404，错误体符合 OpenAI 的 `{"error":{...}}`；裸名歧义 → 400 并列出候选。
 6. [x] 带一个伪造的 `cp_xxx` → 401；本机不带 Key → 通过。
 7. [x] 打开数据库文件确认 `provider_key.secret_cipher` **不是明文**（连 WAL 一起搜，也没有网关 Key 明文）。
-8. [ ] **DSH 接入**：在 DSH 里加一个 provider（`api: openai-completions`，`baseURL: http://127.0.0.1:8787/v1`），能正常对话。
-   carpet 侧**已就绪**：provider `xf`（`https://llmapi.xfcxb.com/v1`）+ 上游 Key + 4 个模型已入库，跑 `start.cmd` 即可；
-   你只需在 DSH 里加 provider 并把模型名写成 `xf/deepseek-v4-pro` 这种形式（carpet 会自动改写成上游认的名字）。
+8. [x] **DSH 接入**：provider 名 `local`（`api: openai-completions`、`baseURL: http://127.0.0.1:8787/v1`、
+   `apiKey: cp_…`），模型 `xf/deepseek-v4-pro`，**已实测对话正常**。
+   注意：DSH 的 provider 若 `apiKey` 为空会直接拒绝发请求，所以本机也得给它一把 `cp_` 网关 Key（P0 的「本机免 Key」只对裸客户端成立）。
 9. [x] **局域网模式**：`CARPET_LISTEN=0.0.0.0` 后，非回环地址不带 Key → 401；带有效网关 Key → 200；`/api/admin/**` → 403。（本机用局域网 IP 访问，与远端设备同一条代码路径）
 10. [x] `build.cmd verify` 全绿（15 个单测）。
 
@@ -1063,4 +1064,4 @@ Error                                 →   response.failed / error
 | 2026-12-05 | v1 | 初稿：P0–P5 路线、技术选型、核心概念与数据模型 |
 | 2026-12-05 | v2 | 定名 `carpet`、落位 `F:\carpet`；按本机实际重定环境（便携 JDK 21、不动全局配置、依赖进 `E:\maven\carpet`）；数据访问由 MyBatis 改为 `JdbcClient`；新增 D9–D12（网页形态、访问边界、接入方式、打包）；P0 加入网关 Key 与 DSH 接入验收；P4 改为 Responses 协议入口；新增 §3.5 UI 规范、§4.9–4.10、§5.4、§10 |
 | 2026-12-05 | v3 | 定下 GitHub 账号 / MIT / 暂不做 Docker；D9 改为「网页管理台 + Java 原生托盘」并新增 §3.6 托盘设计；D13 多协议翻译架构（统一内部模型，三协议六适配器），P4 重写；D4 定为自写迁移器，D5 核对完成（Boot 4.2.0 / Jackson 3）；新增 §2.5 助手写权限清单；局域网开关提前到 P0 可用并加入验收；P3 加入托盘；P5 去掉 Docker；P0 标注「骨架已写、尚未编译」进度 |
-| 2026-12-05 | v3.1 | 账号确认为 **KDouble14**（仓库 URL / pom `url` / LICENSE 用它）；**Java 包名按规范保持全小写** `io.github.kdouble.carpet`（包名不允许大写，与用户名大小写不同属正常）；P0 回填实测结果（`build.cmd verify` 绿、31 项冒烟全过）与三个坑（数据目录时序 / 中文 Windows 脚本编码 / FIN 与 RST）；新增 `.gitattributes` 固定行尾以稳定迁移校验和；新增 `start.cmd` |
+| 2026-12-06 | v3.2 | **P0 收工**：10 条验收全过（含 DSH 接入实测）。新增 `GET /` 存活摘要与静态资源 404 收敛（`/favicon.ico` 回 204，不再打堆栈）；新增「模型名改写」修复（`provider/modelId` → 上游 `modelId`，否则中转站回 503）；冒烟涨到 34 项；记下 DSH 的 provider 必须有非空 `apiKey` 才会发请求 |
