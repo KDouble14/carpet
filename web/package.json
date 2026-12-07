@@ -1,0 +1,21 @@
+{
+  "name": "carpet-admin",
+  "private": true,
+  "version": "0.1.0",
+  "description": "carpet 管理台前端（Vue 3 + Vite，无 UI 组件库）",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "ui-smoke": "node ui-smoke.mjs"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.0",
+    "jsdom": "^27.0.0",
+    "vite": "^7.0.0"
+  }
+}

@@ -62,11 +62,13 @@ powershell -ExecutionPolicy Bypass -File tools\smoke.ps1
 powershell -ExecutionPolicy Bypass -File tools\smoke.ps1 -Slow
 ```
 
-58 项检查覆盖：非流式 / 流式透传、是否真的逐块到达、客户端中断、上游断流、错误原样透传、网关 Key、管理面隔离（Host / Origin / 局域网）、局域网三态、密钥加密入库、日志里的 `trace_id`，
+74 项检查覆盖：非流式 / 流式透传、是否真的逐块到达、客户端中断、上游断流、错误原样透传、网关 Key、管理面隔离（Host / Origin / 局域网）、局域网三态、密钥加密入库、日志里的 `trace_id`，
 以及 **Key 池故障转移**：坏 Key 自动换、坏请求不误伤（状态快照前后一致）、全灭 503 摘要、
 429 冷却 30 秒、冷却到期半开探活恢复、重启后禁用状态保持、同会话粘在同一把 Key 上；
 还有 **跨模型降级**：首选模型下线自动换下一个、`X-Fallback` 三件套、响应 `model` 改成实际模型、
-能力闸门拦住不支持工具调用的模型、成员全不可用时 503 逐条说明。
+能力闸门拦住不支持工具调用的模型、成员全不可用时 503 逐条说明；
+最后是 **用量与成本**：精确 usage 记账、成本算到微美元、缓存命中不重复计费、
+上游不给 usage 时估算并标 `estimated`、客户端中断也留账、30 并发一条不丢、管理台页面可取到、托盘有明确结论。
 
 脚本用**临时数据目录**，跑完自动清理，不碰你的 `data/`；也不需要真 Key——假上游（`tools/mock-upstream.mjs`，零依赖）
 认 `good-key`/`good-key-2`…，另备 `ratelimit-key` / `quota-key` / `server-key` / `quota-once-key` 四种故障 Key。
@@ -99,6 +101,50 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"xf/deepseek-v4-pro","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
+
+### 管理台（浏览器）
+
+打开 **http://127.0.0.1:8787/admin/**（本机才能访问）：
+
+- **概览**：服务状态、今日用量、上游 Key 健康、接入方式一键复制
+- **上游**：中转站增删改 + 每家的 Key 池（健康状态、失败次数、冷却到期时间、手动恢复）
+- **模型**：上下文、能力位（工具 / 视觉 / 推理）、三档单价（美元 / 每百万 token）
+- **路由组**：降级链顺序 + 三个闸门
+- **网关 Key**：`cp_` 密钥，明文只在创建时显示一次
+- **用量**：1 / 7 / 30 天，指标卡 + 按日柱状图 + 按模型 / Provider / Key 的聚合 + 最近 50 条请求（含降级原因、估算标记）
+- **对话**：自测用，流式逐字渲染、可停止、会提示本次是否降级
+
+前端源码在 `web/`（Vue 3 + Vite，无 UI 组件库）。构建产物已提交进 `src/main/resources/static/admin/`，
+所以 `build.cmd package` 出来的 jar 自带管理台。改了前端才需要重新构建：
+
+```bash
+cd web
+npm install
+npm run build      # 产物直接写进 ../src/main/resources/static/admin
+```
+
+开发模式（热更新）：后端先在 8787 跑着，然后 `npm run dev`，打开 http://localhost:5173/admin/。
+
+### 托盘
+
+启动后右下角会出现一个蓝色 carpet 图标：
+
+- **悬停**：今日请求数 / tokens / 花费、可用 Key 数
+- **左键**：状态面板（今日用量 + 每把上游 Key 的健康与冷却剩余）
+- **右键**：打开管理台、复制接入地址、刷新、退出
+
+没有桌面环境（服务器 / 无显示会话）时自动跳过并写日志，**不影响网关运行**；也可以用 `CARPET_TRAY=false` 关掉。
+
+### 用量与成本
+
+```bash
+curl "http://127.0.0.1:8787/api/admin/usage/summary?days=7"   # 汇总 + 按模型/Provider/Key + 按日序列
+curl "http://127.0.0.1:8787/api/admin/usage/recent?limit=20"  # 最近 N 条明细
+```
+
+token 优先用上游返回的精确 `usage`（流式靠 `stream_options.include_usage`，那一帧纯元数据会被网关截留不转发）；
+上游不给时才估算，并在台账与页面里标 `estimated`——**「精确」和「猜的」永远分得开**。
+单价按「每百万 token」填，成本在写入时算好并冻结，之后改价不追溯历史。
 
 ### 接到 DSH
 

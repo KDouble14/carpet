@@ -420,6 +420,70 @@ try {
   $r = Chat 'group/nope'
   Check 'C5  组不存在 → 404 group_not_found' ($r.Status -eq 404 -and (Json $r.Body).error.code -eq 'group_not_found')
 
+  # ================= P3：用量与成本 =================
+  $r = Post "$base/api/admin/models" '{"providerId":"mock","modelId":"priced","displayName":"带单价","inputPrice":1.0,"outputPrice":2.0,"cacheReadPrice":0.5}'
+  Check 'D0  建带单价的模型（输入 1 / 输出 2 / 缓存 0.5，每百万 token）' ($r.Status -eq 201) $r.Body
+  $r = Post "$base/api/admin/models" '{"providerId":"mock","modelId":"no-usage","displayName":"不返 usage"}'
+
+  # 先让此前攒下的台账落库，再清空，让统计只反映本轮（清理是手动动作，永不自动）
+  Start-Sleep -Milliseconds 1300
+  $purge = "$base/api/admin/usage?before=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+  $null = $http.SendAsync((New-Req 'DELETE' $purge $null @{})).GetAwaiter().GetResult()
+
+  $r = Chat 'mock/priced'
+  $s = Chat 'mock/priced' 'hi' -Stream
+  $r2 = Chat 'mock/no-usage'
+  Start-Sleep -Milliseconds 1800   # 台账异步批量落库，等一次 flush
+
+  $rows = Json (Fetch "$base/api/admin/usage/recent?limit=50").Body
+  $plain = @($rows | Where-Object { $_.modelActual -eq 'mock/priced' -and -not $_.stream })[0]
+  $streamed = @($rows | Where-Object { $_.modelActual -eq 'mock/priced' -and $_.stream })[0]
+  $guessed = @($rows | Where-Object { $_.modelActual -eq 'mock/no-usage' })[0]
+
+  Check 'D1  非流式：上游 usage 精确记账（7 进 / 9 出，未标记估算）' ($plain.promptTokens -eq 7 -and $plain.completionTokens -eq 9 -and $plain.estimated -eq $false) "p=$($plain.promptTokens) c=$($plain.completionTokens) est=$($plain.estimated)"
+  Check 'D2  成本按单价算对：7×1 + 9×2 = 25 微美元' ([math]::Abs([double]$plain.cost - 0.000025) -lt 1e-12) $plain.cost
+  Check 'D3  流式：纯 usage 帧不转发给客户端（客户端仍以 [DONE] 收尾）' ($s.Text -notmatch '"choices":\[\]' -and $s.Text -match '\[DONE\]')
+  Check 'D4  流式：include_usage 生效（11 进 / 7 出 / 3 命中缓存，未标记估算）' ($streamed.promptTokens -eq 11 -and $streamed.completionTokens -eq 7 -and $streamed.cachedTokens -eq 3 -and $streamed.estimated -eq $false) "p=$($streamed.promptTokens) c=$($streamed.completionTokens) cached=$($streamed.cachedTokens)"
+  Check 'D5  流式成本：8×1 + 3×0.5 + 7×2 = 23.5 微美元' ([math]::Abs([double]$streamed.cost - 0.0000235) -lt 1e-12) $streamed.cost
+  Check 'D6  上游不给 usage → 估算并标记 estimated=true' ($guessed.estimated -eq $true -and $guessed.totalTokens -gt 0) "total=$($guessed.totalTokens) est=$($guessed.estimated)"
+  Check 'D7  流式记了首 token 延迟（ttft）' ($null -ne $streamed.ttftMs -and $streamed.ttftMs -ge 0) $streamed.ttftMs
+
+  $sum = Json (Fetch "$base/api/admin/usage/summary?days=1").Body
+  Check 'D8  汇总：请求数、总花费、按模型分组、按日序列都有数据' ($sum.totals.requests -ge 3 -and [double]$sum.totals.cost -gt 0 -and @($sum.byModel).Count -ge 2 -and @($sum.series).Count -ge 1) "req=$($sum.totals.requests) cost=$($sum.totals.cost) models=$(@($sum.byModel).Count)"
+  Check 'D9  台账记了调用方与路由（本机匿名 = local / 请求模型 / 实际模型）' ($plain.subject -eq 'local' -and $plain.route -eq 'mock/priced' -and $plain.modelActual -eq 'mock/priced') "subject=$($plain.subject) route=$($plain.route)"
+
+  # ================= P3：管理台 / 客户端中断记账 / 并发不丢 =================
+  $ui = Fetch "$base/admin/"
+  Check 'E1  /admin/ 返回管理台页面（text/html，含 #app 挂载点）' ($ui.Status -eq 200 -and $ui.Body -match 'id="app"') "HTTP $($ui.Status)"
+  $asset = [regex]::Match($ui.Body, '/admin/assets/([^"]+\.js)').Groups[1].Value
+  $js = Fetch "$base/admin/assets/$asset"
+  Check 'E2  页面引用的 JS 产物能取到（静态资源确实打进 jar 了）' ($js.Status -eq 200 -and $js.Body.Length -gt 50000) "$asset $($js.Body.Length) 字节"
+  $idx = Fetch "$base/admin/index.html"
+  Check 'E3  /admin/index.html 直接可访问（README 里的兜底路径）' ($idx.Status -eq 200 -and $idx.Body -match 'id="app"')
+
+  # 客户端中途断开也要留记录（否则「有多少请求白烧了 token」永远查不出来）
+  $null = StreamAbort "$base/v1/chat/completions" '{"model":"mock/priced","messages":[{"role":"user","content":"hi"}],"stream":true}'
+  Start-Sleep -Milliseconds 1700
+  $aborted = @((Json (Fetch "$base/api/admin/usage/recent?limit=50").Body) | Where-Object { $_.clientAborted -eq $true }) | Select-Object -First 1
+  Check 'E4  客户端中断（RST）也记了一笔：client_aborted=true 且 token 不为空' ($null -ne $aborted -and $aborted.totalTokens -gt 0) "tokens=$($aborted.totalTokens) est=$($aborted.estimated)"
+
+  # 并发不丢账：30 个并发请求 → 台账条数必须一条不差
+  Start-Sleep -Milliseconds 1300
+  $purge2 = "$base/api/admin/usage?before=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+  $null = $http.SendAsync((New-Req 'DELETE' $purge2 $null @{})).GetAwaiter().GetResult()
+  $burst = '{"model":"mock/priced","messages":[{"role":"user","content":"并发"}]}'
+  $tasks = [System.Collections.Generic.List[object]]::new()
+  foreach ($i in 1..30) { $tasks.Add($http.SendAsync((New-Req POST "$base/v1/chat/completions" $burst @{}))) }
+  try { [void][System.Threading.Tasks.Task]::WaitAll($tasks.ToArray()) } catch { }
+  $okCount = @($tasks | Where-Object { $_.Status -eq 'RanToCompletion' -and [int]$_.Result.StatusCode -eq 200 }).Count
+  Start-Sleep -Milliseconds 2500
+  $after = Json (Fetch "$base/api/admin/usage/summary?days=1").Body
+  Check 'E5  30 个并发请求全部 200，且台账条数一条不差' ($okCount -eq 30 -and [int]$after.totals.requests -eq 30) "200=$okCount 台账=$($after.totals.requests)"
+
+  # 托盘：有桌面就出图标，没桌面就安静跳过——两种都算通过
+  $tray = Get-Content $log -Raw
+  Check 'E6  托盘初始化有明确结论（ready 或 skipped），不会静默失败' ($tray -match 'tray icon ready|tray skipped|tray disabled')
+
   # B7 状态落库：重启后禁用的 Key 必须还是禁用（否则重启即「全部复活」，把问题掩盖掉）
   $disabledBefore = (KeyByName 'pool' 'k1-bad').health
   Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue

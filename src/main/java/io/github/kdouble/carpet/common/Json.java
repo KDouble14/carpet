@@ -27,6 +27,27 @@ public final class Json {
     return MAPPER.readValue(text, type);
   }
 
+  public static JsonNode readTree(String text) {
+    return MAPPER.readTree(text);
+  }
+
+  /**
+   * 让上游在流式响应的最后一帧附带 usage（{@code stream_options.include_usage}）。
+   * <p>不加这个，流式调用就永远没有精确 token 数，只能估。已有的 {@code stream_options}
+   * 会被保留，只把 {@code include_usage} 置为 true。
+   */
+  public static byte[] withStreamUsage(byte[] bytes) {
+    JsonNode root = MAPPER.readTree(bytes);
+    if (!(root instanceof ObjectNode object)) return bytes;
+    JsonNode stream = object.get("stream");
+    if (stream == null || !stream.asBoolean(false)) return bytes;
+    JsonNode opts = object.get("stream_options");
+    ObjectNode options = opts instanceof ObjectNode o ? o : MAPPER.createObjectNode();
+    options.put("include_usage", true);
+    object.set("stream_options", options);
+    return MAPPER.writeValueAsBytes(object);
+  }
+
   public static String write(Object value) {
     return MAPPER.writeValueAsString(value);
   }

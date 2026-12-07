@@ -101,6 +101,8 @@ public class RouterService {
       Provider provider = candidate.provider();
       Map<String, FailureClass> remap = FailureClassifier.parseRemap(provider.errorRemap());
       byte[] upstreamBody = Json.withModel(body, model.modelId());
+      // P3 计量：让上游在流式响应的最后一帧带上 usage，否则流式请求永远只能估算
+      if (stream) upstreamBody = Json.withStreamUsage(upstreamBody);
       if (!model.modelId().equals(requestedModel)) {
         log.debug("[{}] upstream model name: {} -> {}", traceId, requestedModel, model.modelId());
       }

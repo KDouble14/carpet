@@ -142,6 +142,21 @@ const server = http.createServer(async (req, res) => {
         res.write(`data: ${JSON.stringify(chunk(model, { content: PIECES[i++] }))}\n\n`);
       } else {
         res.write(`data: ${JSON.stringify(chunk(model, {}, 'stop'))}\n\n`);
+        // 像 OpenAI 一样：只有客户端要了 include_usage，才有这个纯元数据的最后一帧
+        if (body.stream_options?.include_usage) {
+          const promptTokens = 11;
+          const completionTokens = 7;
+          res.write(`data: ${JSON.stringify({
+            id: 'chatcmpl-mock', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000),
+            model, choices: [],
+            usage: {
+              prompt_tokens: promptTokens, completion_tokens: completionTokens,
+              total_tokens: promptTokens + completionTokens,
+              prompt_tokens_details: { cached_tokens: 3 },
+              completion_tokens_details: { reasoning_tokens: 0 },
+            },
+          })}\n\n`);
+        }
         res.write('data: [DONE]\n\n');
         res.end();
         clearInterval(timer);
@@ -151,7 +166,10 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  json(res, 200, completion(model, '你好，我是假上游。'));
+  // 「这个上游不返 usage」：P3 验证估算兜底（estimated=true）
+  const payload = completion(model, '你好，我是假上游。');
+  if (body.model === 'no-usage') delete payload.usage;
+  json(res, 200, payload);
 });
 
 server.listen(port, '127.0.0.1', () => {
