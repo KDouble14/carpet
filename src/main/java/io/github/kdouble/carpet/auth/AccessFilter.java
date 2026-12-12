@@ -60,6 +60,9 @@ public class AccessFilter extends OncePerRequestFilter {
         }
       } else if (path.startsWith("/v1/")) {
         String token = bearer(req.getHeader("Authorization"));
+        // Anthropic 客户端（Claude Code 等）用 x-api-key 而不是 Authorization: Bearer。
+        // 两个都认，谁先有值用谁——否则 /v1/messages 在局域网里永远 401。
+        if (token == null) token = bearerPlain(req.getHeader("x-api-key"));
         GatewayKey key = null;
         if (token != null) {
           key = gatewayKeys.findEnabledByTokenHash(TokenHash.sha256Hex(token)).orElse(null);
@@ -69,7 +72,7 @@ public class AccessFilter extends OncePerRequestFilter {
           }
         } else if (!loopback) {
           reject(res, 401, "invalid_api_key",
-              "Missing API key. Remote callers must send 'Authorization: Bearer cp_...'.");
+              "Missing API key. Remote callers must send 'Authorization: Bearer cp_...' or 'x-api-key: cp_...'.");
           return;
         }
         req.setAttribute(ATTR_ACCESS, new AccessContext(loopback, key));
@@ -86,6 +89,13 @@ public class AccessFilter extends OncePerRequestFilter {
     String h = header.trim();
     if (!h.regionMatches(true, 0, "Bearer ", 0, 7)) return null;
     String token = h.substring(7).trim();
+    return token.isEmpty() ? null : token;
+  }
+
+  /** {@code x-api-key} 的值就是裸 token（没有 Bearer 前缀）。 */
+  static String bearerPlain(String header) {
+    if (header == null) return null;
+    String token = header.trim();
     return token.isEmpty() ? null : token;
   }
 

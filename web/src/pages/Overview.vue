@@ -500,7 +500,7 @@ onBeforeUnmount(() => {
     <div class="page-head">
       <div>
         <h1 class="page-title">概览</h1>
-        <p class="page-desc">carpet 本机网关的实时流向、运行状态与今日用量。</p>
+        <p class="page-desc">carpet 本机网关的运行状态与今日用量；最下面是实时流向和最近请求。</p>
       </div>
       <div class="toolbar">
         <button class="btn" type="button" :disabled="loading" @click="refreshAll">
@@ -514,6 +514,145 @@ onBeforeUnmount(() => {
       <button class="btn btn-sm" type="button" @click="load">重试</button>
     </div>
 
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">服务</div>
+            <div class="card-sub">carpet 自己报的状态</div>
+          </div>
+          <Badge v-if="status" :tone="status.ok ? 'ok' : 'danger'">
+            {{ status.ok ? '运行中' : '异常' }}
+          </Badge>
+        </div>
+
+        <dl class="kv">
+          <dt>名称</dt>
+          <dd>{{ status?.name || '—' }}</dd>
+          <dt>版本</dt>
+          <dd>{{ status?.version || '—' }}</dd>
+          <dt>本机地址</dt>
+          <dd class="mono">{{ origin }}</dd>
+          <dt>Provider</dt>
+          <dd>{{ status ? `${status.providers} 个` : '—' }}</dd>
+          <dt>模型</dt>
+          <dd>{{ status ? `${status.models} 个可用` : '—' }}</dd>
+        </dl>
+
+        <div v-if="endpoints.length" class="endpoints">
+          <div class="field-label">对外接口</div>
+          <ul class="endpoint-list">
+            <li v-for="item in endpoints" :key="item.key">
+              <span>{{ item.label }}</span>
+              <code>{{ item.value }}</code>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">今日用量</div>
+            <div class="card-sub">按本地日期切，含所有调用方</div>
+          </div>
+        </div>
+
+        <div v-if="!totals" class="empty">{{ loading ? '加载中…' : '没有拿到用量数据' }}</div>
+        <template v-else>
+          <div class="stat-grid">
+            <div class="stat">
+              <div class="stat-label">请求数</div>
+              <div class="stat-value">{{ formatInt(totals.requests) }}</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Token</div>
+              <div class="stat-value">{{ formatInt(totals.totalTokens) }}</div>
+              <div class="stat-hint">
+                入 {{ formatInt(totals.promptTokens) }} · 出 {{ formatInt(totals.completionTokens) }}
+              </div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">花费（美元）</div>
+              <div class="stat-value">{{ formatUsd(totals.cost) }}</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">失败 / 中断</div>
+              <div class="stat-value">
+                {{ formatInt(totals.failedRequests) }} / {{ formatInt(totals.abortedRequests) }}
+              </div>
+              <div class="stat-hint">状态 ≥ 400 计失败</div>
+            </div>
+          </div>
+          <p v-if="totals.estimatedRequests" class="note hint">
+            其中 {{ formatInt(totals.estimatedRequests) }} 次 token 是按字符估算的（上游没回 usage）。
+          </p>
+        </template>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">上游 Key 健康</div>
+            <div class="card-sub">共 {{ providerKeys.length }} 把，全部 Provider 合计</div>
+          </div>
+          <button class="btn btn-sm btn-ghost" type="button" @click="gotoProviders">
+            管理
+          </button>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat">
+            <div class="stat-label">健康</div>
+            <div class="stat-value">{{ keyHealth.healthy }}</div>
+            <div class="stat-hint">HEALTHY</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">降级</div>
+            <div class="stat-value">{{ keyHealth.degraded }}</div>
+            <div class="stat-hint">
+              DEGRADED{{ keyHealth.halfOpen ? `（含半开 ${keyHealth.halfOpen}）` : '' }}
+            </div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">禁用</div>
+            <div class="stat-value">{{ keyHealth.disabled }}</div>
+            <div class="stat-hint">DISABLED</div>
+          </div>
+        </div>
+        <p class="note hint">
+          禁用的 Key 在冷却到期后会自动半开探活；也可以到 Provider 页手动恢复。
+        </p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">接入方式</div>
+            <div class="card-sub">OpenAI 兼容，客户端只需改 baseURL 和模型名</div>
+          </div>
+        </div>
+
+        <div class="field">
+          <span class="field-label">Base URL</span>
+          <div class="baseurl-row">
+            <code class="baseurl">{{ baseUrl }}</code>
+            <button class="btn btn-sm" type="button" @click="copyBaseUrl">复制</button>
+          </div>
+        </div>
+
+        <p class="baseurl-note">
+          模型名写成 <code>provider/model</code>（例如 <code>xf/deepseek-v4-pro</code>），
+          或者 <code>group/名字</code>（例如 <code>group/daily</code>）来走路由组的降级链。
+        </p>
+        <p class="baseurl-note">
+          本机调用不需要 apiKey；给局域网的人用需要 <code>cp_</code> 开头的网关 Key（在「网关 Key」页生成）。
+        </p>
+        <pre class="code-block">curl {{ baseUrl }}/models</pre>
+      </section>
+    </div>
     <!-- 实时流向：客户端 → carpet → 上游 Key -->
     <section class="card flow-card">
       <div class="card-head">
@@ -720,145 +859,6 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <div class="grid-2">
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title">服务</div>
-            <div class="card-sub">carpet 自己报的状态</div>
-          </div>
-          <Badge v-if="status" :tone="status.ok ? 'ok' : 'danger'">
-            {{ status.ok ? '运行中' : '异常' }}
-          </Badge>
-        </div>
-
-        <dl class="kv">
-          <dt>名称</dt>
-          <dd>{{ status?.name || '—' }}</dd>
-          <dt>版本</dt>
-          <dd>{{ status?.version || '—' }}</dd>
-          <dt>本机地址</dt>
-          <dd class="mono">{{ origin }}</dd>
-          <dt>Provider</dt>
-          <dd>{{ status ? `${status.providers} 个` : '—' }}</dd>
-          <dt>模型</dt>
-          <dd>{{ status ? `${status.models} 个可用` : '—' }}</dd>
-        </dl>
-
-        <div v-if="endpoints.length" class="endpoints">
-          <div class="field-label">对外接口</div>
-          <ul class="endpoint-list">
-            <li v-for="item in endpoints" :key="item.key">
-              <span>{{ item.label }}</span>
-              <code>{{ item.value }}</code>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title">今日用量</div>
-            <div class="card-sub">按本地日期切，含所有调用方</div>
-          </div>
-        </div>
-
-        <div v-if="!totals" class="empty">{{ loading ? '加载中…' : '没有拿到用量数据' }}</div>
-        <template v-else>
-          <div class="stat-grid">
-            <div class="stat">
-              <div class="stat-label">请求数</div>
-              <div class="stat-value">{{ formatInt(totals.requests) }}</div>
-            </div>
-            <div class="stat">
-              <div class="stat-label">Token</div>
-              <div class="stat-value">{{ formatInt(totals.totalTokens) }}</div>
-              <div class="stat-hint">
-                入 {{ formatInt(totals.promptTokens) }} · 出 {{ formatInt(totals.completionTokens) }}
-              </div>
-            </div>
-            <div class="stat">
-              <div class="stat-label">花费（美元）</div>
-              <div class="stat-value">{{ formatUsd(totals.cost) }}</div>
-            </div>
-            <div class="stat">
-              <div class="stat-label">失败 / 中断</div>
-              <div class="stat-value">
-                {{ formatInt(totals.failedRequests) }} / {{ formatInt(totals.abortedRequests) }}
-              </div>
-              <div class="stat-hint">状态 ≥ 400 计失败</div>
-            </div>
-          </div>
-          <p v-if="totals.estimatedRequests" class="note hint">
-            其中 {{ formatInt(totals.estimatedRequests) }} 次 token 是按字符估算的（上游没回 usage）。
-          </p>
-        </template>
-      </section>
-    </div>
-
-    <div class="grid-2">
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title">上游 Key 健康</div>
-            <div class="card-sub">共 {{ providerKeys.length }} 把，全部 Provider 合计</div>
-          </div>
-          <button class="btn btn-sm btn-ghost" type="button" @click="gotoProviders">
-            管理
-          </button>
-        </div>
-
-        <div class="stat-grid">
-          <div class="stat">
-            <div class="stat-label">健康</div>
-            <div class="stat-value">{{ keyHealth.healthy }}</div>
-            <div class="stat-hint">HEALTHY</div>
-          </div>
-          <div class="stat">
-            <div class="stat-label">降级</div>
-            <div class="stat-value">{{ keyHealth.degraded }}</div>
-            <div class="stat-hint">
-              DEGRADED{{ keyHealth.halfOpen ? `（含半开 ${keyHealth.halfOpen}）` : '' }}
-            </div>
-          </div>
-          <div class="stat">
-            <div class="stat-label">禁用</div>
-            <div class="stat-value">{{ keyHealth.disabled }}</div>
-            <div class="stat-hint">DISABLED</div>
-          </div>
-        </div>
-        <p class="note hint">
-          禁用的 Key 在冷却到期后会自动半开探活；也可以到 Provider 页手动恢复。
-        </p>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title">接入方式</div>
-            <div class="card-sub">OpenAI 兼容，客户端只需改 baseURL 和模型名</div>
-          </div>
-        </div>
-
-        <div class="field">
-          <span class="field-label">Base URL</span>
-          <div class="baseurl-row">
-            <code class="baseurl">{{ baseUrl }}</code>
-            <button class="btn btn-sm" type="button" @click="copyBaseUrl">复制</button>
-          </div>
-        </div>
-
-        <p class="baseurl-note">
-          模型名写成 <code>provider/model</code>（例如 <code>xf/deepseek-v4-pro</code>），
-          或者 <code>group/名字</code>（例如 <code>group/daily</code>）来走路由组的降级链。
-        </p>
-        <p class="baseurl-note">
-          本机调用不需要 apiKey；给局域网的人用需要 <code>cp_</code> 开头的网关 Key（在「网关 Key」页生成）。
-        </p>
-        <pre class="code-block">curl {{ baseUrl }}/models</pre>
-      </section>
-    </div>
   </div>
 </template>
 
