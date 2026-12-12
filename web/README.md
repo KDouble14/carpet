@@ -93,8 +93,23 @@ web/
         ├── Groups.vue      # 路由组与降级顺序（↑↓ 排序）
         ├── GatewayKeys.vue # 发给客户端的 cp_ 密钥（明文只显示一次）
         ├── Usage.vue       # 用量与成本：指标卡、三维度聚合、按日柱状图、最近请求
+        ├── Magpie.vue      # Magpie 流向：此刻在途请求的流向动画 + 最近请求
         └── Chat.vue        # 自测对话：真实流式逐块渲染、停止、降级提示
 ```
+
+## Magpie 流向（`#/magpie`）
+
+「此刻网关里正在发生什么」：左列上游 Provider、中间 carpet、右列客户端。有请求在途时，对应那条
+连线会出现流动的虚线段，方向跟着请求阶段翻转。
+
+- 数据只有一个来源：`GET /api/admin/activity?limit=20`（`inFlight` 画动画、`recent` 填表格），
+  **0.8 秒**轮询一次，`setInterval` 在组件卸载时清掉；Provider / Key / 模型节点各拉一次、60 秒刷一次。
+- 轮询失败不弹错误：保留上一帧数据，页面右上角显示「连接中断，重试中」。
+- 动画：SVG `line` 上 `stroke-dasharray: 7 9` + `@keyframes` 推 `stroke-dashoffset`（0 → -32，
+  正好两个整周期，循环无缝）；方向用 `animation-direction: reverse` 翻转，不重建 DOM、不重启动画。
+  `SENDING`（请求发往上游）= 反着流，`RECEIVING`（上游已回话）= 顺着流。
+- 「允许的模型」在网关 Key 页是可点选的 chips（来自 `/api/admin/models`），提交时用英文逗号拼回
+  `allowedModels`；一个都不选 = 空串 = 不限制。
 
 ## 约定
 

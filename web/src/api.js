@@ -150,6 +150,12 @@ export const getUsageSummary = (days) =>
 export const listRecentUsage = (limit = 50) =>
   request(`/api/admin/usage/recent?limit=${encodeURIComponent(limit)}`);
 
+/* ---------- Activity（此刻的流向：在途请求 + 最近结束） ---------- */
+
+// 全在内存里，读一次是微秒级；管理台 0.8 秒轮询一次足够，别更密
+export const getActivity = (limit = 20) =>
+  request(`/api/admin/activity?limit=${encodeURIComponent(limit)}`);
+
 /* ---------- Chat（自测对话，走 OpenAI 兼容接口） ---------- */
 
 export const listChatModels = async () => {

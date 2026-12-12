@@ -484,6 +484,12 @@ try {
   $tray = Get-Content $log -Raw
   Check 'E6  托盘初始化有明确结论（ready 或 skipped），不会静默失败' ($tray -match 'tray icon ready|tray skipped|tray disabled')
 
+  # 实时活动（管理台 Magpie 流向图的数据源）：在途 + 最近
+  $act = Json (Fetch "$base/api/admin/activity?limit=5").Body
+  $lastDone = @($act.recent)[0]
+  Check 'E7  活动接口：最近请求带 Key 名、模型、耗时与成败' ($null -ne $lastDone -and $lastDone.keyHint -and $lastDone.model -and $lastDone.latencyMs -gt 0 -and $lastDone.ok) "key=$($lastDone.keyHint) model=$($lastDone.model) ms=$($lastDone.latencyMs)"
+  Check 'E8  活动接口：没有残留的在途请求（收尾干净，动画不会卡住一条线）' (@($act.inFlight).Count -eq 0) "inFlight=$(@($act.inFlight).Count)"
+
   # B7 状态落库：重启后禁用的 Key 必须还是禁用（否则重启即「全部复活」，把问题掩盖掉）
   $disabledBefore = (KeyByName 'pool' 'k1-bad').health
   Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue

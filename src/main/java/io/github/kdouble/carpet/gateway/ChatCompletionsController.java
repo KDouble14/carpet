@@ -1,5 +1,6 @@
 package io.github.kdouble.carpet.gateway;
 
+import io.github.kdouble.carpet.activity.ActivityTracker;
 import io.github.kdouble.carpet.auth.AccessContext;
 import io.github.kdouble.carpet.auth.AccessFilter;
 import io.github.kdouble.carpet.common.ApiException;
@@ -49,14 +50,17 @@ public class ChatCompletionsController {
   private final GatewayKeyRepository gatewayKeys;
   private final SseForwarder sse;
   private final UsageRecorder usage;
+  private final ActivityTracker activity;
 
   public ChatCompletionsController(CandidatePlanner planner, RouterService router,
-                                   GatewayKeyRepository gatewayKeys, SseForwarder sse, UsageRecorder usage) {
+                                   GatewayKeyRepository gatewayKeys, SseForwarder sse, UsageRecorder usage,
+                                   ActivityTracker activity) {
     this.planner = planner;
     this.router = router;
     this.gatewayKeys = gatewayKeys;
     this.sse = sse;
     this.usage = usage;
+    this.activity = activity;
   }
 
   @PostMapping("/v1/chat/completions")
@@ -81,10 +85,13 @@ public class ChatCompletionsController {
     String sessionId = StickyRouter.sessionId(access == null ? null : access.subject(), view.user(), body);
     log.info("[{}] {} -> {} ({} candidate{}) stream={}", traceId, subject, plan.requested(),
         plan.candidates().size(), plan.candidates().size() == 1 ? "" : "s", stream);
+    // 管理台流向动画的起点（此刻还不知道会落到哪把 Key）
+    activity.begin(traceId, subject, plan.requested());
 
     if (plan.candidates().isEmpty()) {
       writeNoCandidate(res, traceId, plan);
       record(traceId, subject, plan, null, Usage.EMPTY, startedAt, false, false, "no_usable_candidate");
+      activity.finish(traceId, 503);
       return;
     }
 
@@ -99,6 +106,7 @@ public class ChatCompletionsController {
     if (out.exhausted()) {
       writeAllFailed(res, traceId, plan.requested(), out.failures());
       record(traceId, subject, plan, out, Usage.EMPTY, startedAt, stream, false, "all_keys_failed");
+      activity.finish(traceId, 503);
       return;
     }
 
@@ -124,6 +132,7 @@ public class ChatCompletionsController {
       log.info("[{}] done (buffered), {} bytes, status {}", traceId, payload.length, out.status());
       record(traceId, subject, plan, out, usageOf(payload, body, stream), startedAt, stream, false,
           out.status() >= 400 ? failureCode(out) : null);
+      activity.finish(traceId, out.status());
       return;
     }
     if (stream) {
@@ -132,6 +141,7 @@ public class ChatCompletionsController {
       Usage u = so.usage() != null ? so.usage() : UsageExtractor.estimate(body, so.dataChars());
       record(traceId, subject, plan, out, u, startedAt, true, so.clientAborted(),
           so.upstreamInterrupted() ? "upstream_interrupted" : null, so.ttftMs());
+      activity.finish(traceId, so.clientAborted() ? 499 : 200);
     } else {
       try (InputStream in = out.upstream().body()) {
         byte[] bytes = in.readAllBytes();
@@ -141,6 +151,7 @@ public class ChatCompletionsController {
         res.getOutputStream().write(payload);
         log.info("[{}] done, {} bytes", traceId, payload.length);
         record(traceId, subject, plan, out, usageOf(payload, body, false), startedAt, false, false, null);
+        activity.finish(traceId, 200);
       }
     }
   }

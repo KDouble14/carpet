@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import AppModal from '../components/AppModal.vue';
 import ToggleSwitch from '../components/ToggleSwitch.vue';
 import { confirmAction } from '../composables/confirm.js';
@@ -8,6 +8,7 @@ import {
   createGatewayKey,
   deleteGatewayKey,
   listGatewayKeys,
+  listModels,
   updateGatewayKey,
 } from '../api.js';
 import { copyText } from '../utils/clipboard.js';
@@ -22,15 +23,115 @@ const editingId = ref('');
 const saving = ref(false);
 const form = reactive({
   name: '',
-  allowedModels: '',
   dailyTokenLimit: '',
   dailyCostLimit: '',
   enabled: true,
 });
 
-// 新建成功后的明文 token：只在弹窗里出现这一次
-const createdToken = ref('');
-const createdName = ref('');
+/* ---------- 允许的模型：可点选 chips ---------- */
+
+// 模型表（GET /api/admin/models），用来渲染可点的 chip；拉不到也不挡住列表页
+const models = ref([]);
+const modelsLoading = ref(false);
+const modelsError = ref('');
+
+// 选中的模型 id；数组顺序就是提交时的顺序
+const selectedModels = ref([]);
+const modelSearch = ref('');
+// 编辑前的原值：后端 PUT 对空值会保留原值，清空时要提示一句
+const originAllowedModels = ref('');
+
+// 逗号（半角/全角）、分号、换行都当分隔符：库里可能有手填的脏值
+const SEPARATORS = /[,，;；\r\n]+/;
+
+/**
+ * 把库里的逗号串解析成 id 数组。
+ * 容错：去掉前后空格、丢掉空段与重复项；不认识的 id 也保留——未知模型不该被静默丢掉。
+ */
+function parseAllowedModels(raw) {
+  const ids = [];
+  for (const part of String(raw ?? '').split(SEPARATORS)) {
+    const id = part.trim();
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+// 序列化：英文逗号拼接；一个都不选 = 空字符串 = 不限制
+const allowedModelsText = computed(() => selectedModels.value.join(','));
+
+const modelIndex = computed(() => {
+  const map = new Map();
+  for (const model of models.value) if (model?.id) map.set(model.id, model);
+  return map;
+});
+
+// 弹窗里要渲染的 chips：先模型表里的（可按搜索词过滤），再把库里的未知 id 补在最后
+const modelOptions = computed(() => {
+  const keyword = modelSearch.value.trim().toLowerCase();
+  const matched = (text) => !keyword || String(text).toLowerCase().includes(keyword);
+
+  const options = [];
+  for (const model of models.value) {
+    if (!model?.id) continue;
+    const label = model.displayName || '';
+    if (!matched(model.id) && !matched(label)) continue;
+    options.push({ id: model.id, known: true, available: model.available !== false });
+  }
+  // 未知 id 不受搜索词影响，始终列在最后：用户得看得见「库里还有它」才好决定清不清
+  for (const id of selectedModels.value) {
+    if (!modelIndex.value.has(id)) options.push({ id, known: false, available: false });
+  }
+  return options;
+});
+
+// 列表页用：每个 Key 前 3 个模型 + 余量
+const keyModelChips = computed(() => {
+  const map = new Map();
+  for (const key of keys.value) {
+    const ids = parseAllowedModels(key.allowedModels);
+    map.set(key.id, {
+      total: ids.length,
+      shown: ids.slice(0, 3),
+      more: Math.max(0, ids.length - 3),
+    });
+  }
+  return map;
+});
+
+function isSelected(id) {
+  return selectedModels.value.includes(id);
+}
+
+function toggleModel(id) {
+  selectedModels.value = isSelected(id)
+    ? selectedModels.value.filter((item) => item !== id)
+    : [...selectedModels.value, id];
+}
+
+// 全选 = 模型表全选 + 库里那些未知 id（点全选不该顺手清掉脏数据）
+function selectAllModels() {
+  const ids = [];
+  for (const model of models.value) if (model?.id && !ids.includes(model.id)) ids.push(model.id);
+  for (const id of selectedModels.value) if (!ids.includes(id)) ids.push(id);
+  selectedModels.value = ids;
+}
+
+// 只选当前可用：未知 id 保留（模型表里没有不代表它不存在）
+function selectAvailableModels() {
+  const ids = [];
+  for (const model of models.value) {
+    if (model?.id && model.available !== false && !ids.includes(model.id)) ids.push(model.id);
+  }
+  for (const id of selectedModels.value) if (!ids.includes(id)) ids.push(id);
+  selectedModels.value = ids;
+}
+
+function clearModels() {
+  selectedModels.value = [];
+}
+
+/* ---------- 列表 ---------- */
 
 async function load() {
   loading.value = true;
@@ -44,28 +145,53 @@ async function load() {
   }
 }
 
+async function loadModels() {
+  modelsLoading.value = true;
+  modelsError.value = '';
+  try {
+    models.value = await listModels();
+  } catch (e) {
+    modelsError.value = e.message;
+  } finally {
+    modelsLoading.value = false;
+  }
+}
+
+/* ---------- 弹窗 ---------- */
+
+// 新建成功后的明文 token：只在弹窗里出现这一次
+const createdToken = ref('');
+const createdName = ref('');
+
 function openCreate() {
   editingId.value = '';
   Object.assign(form, {
     name: '',
-    allowedModels: '',
     dailyTokenLimit: '',
     dailyCostLimit: '',
     enabled: true,
   });
+  selectedModels.value = [];
+  originAllowedModels.value = '';
+  modelSearch.value = '';
   modal.value = true;
+  // 模型表可能还没拉过 / 上次失败了，打开弹窗时补一次
+  if (!models.value.length && !modelsLoading.value) loadModels();
 }
 
 function openEdit(key) {
   editingId.value = key.id;
   Object.assign(form, {
     name: key.name || '',
-    allowedModels: key.allowedModels || '',
     dailyTokenLimit: key.dailyTokenLimit ?? '',
     dailyCostLimit: key.dailyCostLimit ?? '',
     enabled: key.enabled,
   });
+  selectedModels.value = parseAllowedModels(key.allowedModels);
+  originAllowedModels.value = key.allowedModels || '';
+  modelSearch.value = '';
   modal.value = true;
+  if (!models.value.length && !modelsLoading.value) loadModels();
 }
 
 async function saveKey() {
@@ -77,7 +203,8 @@ async function saveKey() {
 
   const payload = {
     name,
-    allowedModels: form.allowedModels.trim() || undefined,
+    // 空字符串 = 明确清空（改为「不限制」）；后端把 null 当「不改」，空串当「清空」
+    allowedModels: allowedModelsText.value,
     dailyTokenLimit: toIntOrNull(form.dailyTokenLimit),
     dailyCostLimit: toNumberOrNull(form.dailyCostLimit),
     enabled: form.enabled,
@@ -140,7 +267,10 @@ async function copyCreatedToken() {
   toast(ok ? '已复制，存到安全的地方' : '复制失败，请手动选中复制', ok ? 'success' : 'error');
 }
 
-onMounted(load);
+onMounted(() => {
+  load();
+  loadModels();
+});
 </script>
 
 <template>
@@ -210,7 +340,14 @@ onMounted(load);
                 />
               </td>
               <td>
-                <span v-if="key.allowedModels" class="chip">{{ key.allowedModels }}</span>
+                <div v-if="keyModelChips.get(key.id)?.total" class="model-chips">
+                  <span v-for="id in keyModelChips.get(key.id).shown" :key="id" class="chip">
+                    {{ id }}
+                  </span>
+                  <span v-if="keyModelChips.get(key.id).more" class="chip chip-more">
+                    +{{ keyModelChips.get(key.id).more }}
+                  </span>
+                </div>
                 <span v-else class="hint">不限制</span>
               </td>
               <td class="num">{{ key.dailyTokenLimit ?? '不限制' }}</td>
@@ -234,7 +371,7 @@ onMounted(load);
     <AppModal
       v-if="modal"
       :title="editingId ? '编辑网关 Key' : '新建网关 Key'"
-      width="560px"
+      width="620px"
       @close="modal = false"
     >
       <label class="field">
@@ -243,11 +380,70 @@ onMounted(load);
         <span class="hint">用量页的「调用方」会显示它</span>
       </label>
 
-      <label class="field">
+      <div class="field">
         <span class="field-label">允许的模型（可选）</span>
-        <input v-model="form.allowedModels" class="input" placeholder="xf/deepseek-v4-pro, xf/glm-5.3" />
-        <span class="hint">逗号分隔的模型 id；留空 = 不限制</span>
-      </label>
+
+        <div class="model-tools">
+          <button class="btn btn-sm" type="button" :disabled="!models.length" @click="selectAllModels">
+            全选
+          </button>
+          <button
+            class="btn btn-sm"
+            type="button"
+            :disabled="!selectedModels.length"
+            @click="clearModels"
+          >
+            清空
+          </button>
+          <button
+            class="btn btn-sm"
+            type="button"
+            :disabled="!models.length"
+            @click="selectAvailableModels"
+          >
+            只选当前可用模型
+          </button>
+          <span class="hint model-count">已选 {{ selectedModels.length }} 个</span>
+        </div>
+
+        <input v-model="modelSearch" class="input" placeholder="搜索模型 id（例如 deepseek）…" />
+
+        <div v-if="modelsError" class="error-box">
+          <span>模型列表没拉到：{{ modelsError }}</span>
+          <button class="btn btn-sm" type="button" @click="loadModels">重试</button>
+        </div>
+        <div v-else class="chip-picker">
+          <div v-if="modelsLoading && !models.length" class="empty">加载中…</div>
+          <div v-else-if="!modelOptions.length" class="empty">
+            {{ models.length ? '没有匹配的模型' : '还没有登记模型，先去「模型」页加一个' }}
+          </div>
+          <button
+            v-for="option in modelOptions"
+            :key="option.id"
+            type="button"
+            class="chip chip-select"
+            :class="{
+              'is-on': isSelected(option.id),
+              'is-unknown': !option.known,
+              'is-unavailable': option.known && !option.available,
+            }"
+            @click="toggleModel(option.id)"
+          >
+            <span class="chip-id">{{ option.id }}</span>
+            <span v-if="!option.known" class="chip-tag">未知</span>
+            <span v-else-if="!option.available" class="chip-tag">不可用</span>
+          </button>
+        </div>
+
+        <span class="hint">
+          点一下切换选中。<strong>一个都不选 = 不限制</strong>（允许所有模型）；提交时按英文逗号拼成
+          <code>xf/deepseek-flash,xf/glm-5.3</code> 这样的串。
+        </span>
+      </div>
+
+      <div v-if="editingId && originAllowedModels && !selectedModels.length" class="warn-box">
+        这把 Key 原本限制了模型，现在一个都没选——保存后它会变成「不限制」，任何已注册模型都能用。
+      </div>
 
       <div class="form-grid">
         <label class="field">
@@ -291,3 +487,101 @@ onMounted(load);
     </AppModal>
   </div>
 </template>
+
+<style scoped>
+/* ---------- 列表页里的模型 chip ---------- */
+
+.model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 280px;
+}
+
+.chip-more {
+  background: var(--cp-primary-soft);
+  color: var(--cp-primary);
+}
+
+/* ---------- 弹窗里的可点选 chips ---------- */
+
+.model-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.model-count {
+  margin-left: auto;
+}
+
+.chip-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 200px;
+  padding: 8px;
+  overflow-y: auto;
+  border: 1px solid var(--cp-border);
+  border-radius: var(--cp-radius-sm);
+  background: #fbfcfe;
+}
+
+/* 选中蓝底白字，未选中白底灰边 */
+.chip-select {
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--cp-border-strong);
+  border-radius: 6px;
+  background: var(--cp-surface);
+  color: var(--cp-text-2);
+  font-family: var(--cp-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.chip-select:hover {
+  border-color: var(--cp-primary);
+  color: var(--cp-primary);
+}
+
+.chip-select.is-on {
+  border-color: var(--cp-primary);
+  background: var(--cp-primary);
+  color: #fff;
+}
+
+.chip-select.is-on:hover {
+  border-color: var(--cp-primary-hover);
+  background: var(--cp-primary-hover);
+}
+
+/* 库里存在、模型表里没有的 id：未选中时标灰 + 虚线边，选中后照常蓝底（虚线留着当提示） */
+.chip-select.is-unknown:not(.is-on) {
+  border-style: dashed;
+  background: #f2f4f8;
+  color: var(--cp-text-3);
+}
+
+.chip-select.is-unknown.is-on {
+  border-style: dashed;
+}
+
+.chip-select.is-unavailable:not(.is-on) {
+  color: var(--cp-text-3);
+}
+
+.chip-select.is-on .chip-tag {
+  color: #fff;
+  opacity: 0.85;
+}
+
+.chip-tag {
+  font-family: var(--cp-font);
+  font-size: 11px;
+  color: var(--cp-text-3);
+}
+</style>

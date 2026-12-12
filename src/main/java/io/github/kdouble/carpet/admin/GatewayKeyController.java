@@ -71,7 +71,8 @@ public class GatewayKeyController {
         Admin.firstNonNull(Admin.blankToNull(in.name()), old.name()),
         old.tokenHash(), old.tokenHint(),
         Admin.firstNonNull(in.enabled(), old.enabled()),
-        Admin.firstNonNull(Admin.blankToNull(in.allowedModels()), old.allowedModels()),
+        // 允许模型：null/未传 = 不改；空串 = 明确清空（否则「改成不限制」永远改不掉）
+        in.allowedModels() == null ? old.allowedModels() : Admin.blankToNull(in.allowedModels()),
         Admin.firstNonNull(in.dailyTokenLimit(), old.dailyTokenLimit()),
         Admin.firstNonNull(in.dailyCostLimit(), old.dailyCostLimit()),
         old.lastUsedAt(), old.createdAt(), Admin.now());

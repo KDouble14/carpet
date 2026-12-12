@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import io.github.kdouble.carpet.activity.ActivityTracker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -73,15 +74,19 @@ public class RouterService {
   private final FailureClassifier classifier;
   private final ProviderClient providerClient;
   private final ModelRepository models;
+  /** 可选：给管理台画流向动画用（内存里的在途状态），不在也不影响路由。 */
+  private final ActivityTracker activity;
 
   public RouterService(KeySelector keySelector, KeyHealthService keyHealth, StickyRouter sticky,
-                       FailureClassifier classifier, ProviderClient providerClient, ModelRepository models) {
+                       FailureClassifier classifier, ProviderClient providerClient, ModelRepository models,
+                       ActivityTracker activity) {
     this.keySelector = keySelector;
     this.keyHealth = keyHealth;
     this.sticky = sticky;
     this.classifier = classifier;
     this.providerClient = providerClient;
     this.models = models;
+    this.activity = activity;
   }
 
   public Outcome chat(String traceId, String sessionId, String requestedModel, List<Candidate> chain,
@@ -119,6 +124,8 @@ public class RouterService {
 
         UpstreamResponse up;
         try {
+          // 管理台流向动画：此刻这条请求压在这把 Key 上、方向是「往外发」
+          activity.attempt(traceId, null, requestedModel, provider.id(), key.id(), key.hint(), model.id());
           up = providerClient.chat(provider.baseUrl(), selected.secret(), upstreamBody, stream);
         } catch (ApiException e) {
           // 连不上 / 读超时：归 UPSTREAM，换下一把 Key 再试（这类失败通常与 Key 无关，但换一个出口经常就好了）
@@ -135,6 +142,7 @@ public class RouterService {
         if (up.status() >= 200 && up.status() < 300) {
           keyHealth.success(key);
           sticky.bind(sessionId, key.id());
+          activity.respond(traceId); // 上游回话了，动画方向反过来
           log.info("[{}] key#{} ok ({}) {}{}", traceId, index, key.hint(), model.id(),
               c > 0 ? " [fallback #" + (c + 1) + "]" : "");
           return new Outcome(up, null, model, key, index, failures);
