@@ -125,7 +125,8 @@ public class RouterService {
         UpstreamResponse up;
         try {
           // 管理台流向动画：此刻这条请求压在这把 Key 上、方向是「往外发」
-          activity.attempt(traceId, null, requestedModel, provider.id(), key.id(), key.hint(), model.id());
+          activity.attempt(traceId, null, requestedModel, provider.id(), key.id(), key.name(), key.hint(),
+              model.id());
           up = providerClient.chat(provider.baseUrl(), selected.secret(), upstreamBody, stream);
         } catch (ApiException e) {
           // 连不上 / 读超时：归 UPSTREAM，换下一把 Key 再试（这类失败通常与 Key 无关，但换一个出口经常就好了）

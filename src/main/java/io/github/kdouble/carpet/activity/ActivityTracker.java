@@ -34,11 +34,12 @@ public class ActivityTracker {
 
   /** 在途请求快照。{@code model} 可能还没确定（还没选到 Key）。 */
   public record InFlight(String traceId, String subject, String requested, String providerId, String keyId,
-                         String keyHint, String model, String phase, long startedAt, long elapsedMs) {}
+                         String keyName, String keyHint, String model, String phase, long startedAt,
+                         long elapsedMs) {}
 
   /** 已经结束的请求（最近 N 条，新的在前）。 */
-  public record Finished(String traceId, String subject, String requested, String providerId, String keyHint,
-                         String model, int status, boolean ok, long latencyMs, long finishedAt,
+  public record Finished(String traceId, String subject, String requested, String providerId, String keyName,
+                         String keyHint, String model, int status, boolean ok, long latencyMs, long finishedAt,
                          String errorCode) {}
 
   /** 一次查询的完整结果。 */
@@ -53,6 +54,7 @@ public class ActivityTracker {
     String requested;
     String providerId;
     String keyId;
+    String keyName;
     String keyHint;
     String model;
     Phase phase = Phase.SENDING;
@@ -83,7 +85,7 @@ public class ActivityTracker {
 
   /** 选中了候选模型 + 一把 Key，请求即将发出。 */
   public void attempt(String traceId, String subject, String requested, String providerId, String keyId,
-                      String keyHint, String model) {
+                      String keyName, String keyHint, String model) {
     if (traceId == null || traceId.isBlank()) return;
     try {
       Live entry = live.computeIfAbsent(traceId, id -> new Live(System.currentTimeMillis()));
@@ -91,6 +93,7 @@ public class ActivityTracker {
       entry.requested = requested != null ? requested : entry.requested;
       entry.providerId = providerId;
       entry.keyId = keyId;
+      entry.keyName = keyName;
       entry.keyHint = keyHint;
       entry.model = model;
       entry.phase = Phase.SENDING;
@@ -113,7 +116,8 @@ public class ActivityTracker {
       long now = System.currentTimeMillis();
       Finished finished = new Finished(traceId, entry == null ? null : entry.subject,
           entry == null ? null : entry.requested, entry == null ? null : entry.providerId,
-          entry == null ? null : entry.keyHint, entry == null ? null : entry.model, status,
+          entry == null ? null : entry.keyName, entry == null ? null : entry.keyHint,
+          entry == null ? null : entry.model, status,
           status >= 200 && status < 400, entry == null ? 0 : now - entry.startedAt, now,
           status >= 400 ? "http_" + status : null);
       synchronized (recentLock) {
@@ -136,8 +140,8 @@ public class ActivityTracker {
         live.remove(e.getKey(), v); // 异常退出留下的幽灵，顺手清掉
         continue;
       }
-      current.add(new InFlight(e.getKey(), v.subject, v.requested, v.providerId, v.keyId, v.keyHint, v.model,
-          v.phase.name(), v.startedAt, age));
+      current.add(new InFlight(e.getKey(), v.subject, v.requested, v.providerId, v.keyId, v.keyName, v.keyHint,
+          v.model, v.phase.name(), v.startedAt, age));
     }
     // 新的在前，动画和列表都更好读
     current.sort((a, b) -> Long.compare(b.startedAt(), a.startedAt()));

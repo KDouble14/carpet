@@ -6,7 +6,6 @@ import Models from './pages/Models.vue';
 import Groups from './pages/Groups.vue';
 import GatewayKeys from './pages/GatewayKeys.vue';
 import Usage from './pages/Usage.vue';
-import Magpie from './pages/Magpie.vue';
 import Chat from './pages/Chat.vue';
 import ToastHost from './components/ToastHost.vue';
 import ConfirmHost from './components/ConfirmHost.vue';
@@ -24,7 +23,6 @@ const ROUTES = [
   { key: 'groups', label: '路由组', title: '路由组', component: Groups },
   { key: 'gateway-keys', label: '网关 Key', title: '网关 Key', component: GatewayKeys },
   { key: 'usage', label: '用量与成本', title: '用量与成本', component: Usage },
-  { key: 'magpie', label: 'Magpie 流向', title: 'Magpie 流向', component: Magpie },
   { key: 'chat', label: '自测对话', title: '自测对话', component: Chat },
 ];
 
