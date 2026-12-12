@@ -448,10 +448,6 @@ public class TrayService {
     menuWindow.setVisible(false);
   }
 
-  private void hideMenu() {
-    if (menuWindow != null) menuWindow.setVisible(false);
-  }
-
   private JWindow buildMenu() {
     JWindow window = new JWindow();
     window.setAlwaysOnTop(true);
