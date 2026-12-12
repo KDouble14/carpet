@@ -89,10 +89,16 @@ public class TrayService {
   /** 卡片圆角；阴影留白也要留够，否则圆角会被裁掉。 */
   private static final int RADIUS = 18;
   private static final int SHADOW = 10;
-  private static final int PANEL_WIDTH = 384;
+  private static final int PANEL_WIDTH = 400;
 
-  /** 中文字形由这个字体保证；选不到就换下一个，绝不画成方块。 */
-  private static final String SAMPLE_CN = "打开管理台退出复制地址";
+  /**
+   * 中文字形由这个字体保证；选不到就换下一个，绝不画成方块。
+   * <p>样本里刻意塞了面板上真会用到的标点和符号（× · ：，（）→）：缺哪个字就不是好字体，
+   * 少一个字符就够让用户看到「乱码」。
+   */
+  private static final String SAMPLE_CN =
+      "打开管理台退出复制地址×·：，（）→今日正常探活中降级禁用分钟请求花费模型可用拖动条收起刷新状态"
+          + "还没有配上游把去管理看估算次第";
   private static final String[] FONT_CANDIDATES = {
       "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "SimHei", "Noto Sans CJK SC", "Dialog"
   };
@@ -123,6 +129,10 @@ public class TrayService {
   private long lastShownAt;
   /** 上一次处理左键的时间，用来防抖（一次点击只能切换一次）。 */
   private long lastToggleAt;
+  /** 面板刚因为失焦被收起的时间点。 */
+  private long hiddenByFocusAt;
+  /** 上一次渲染的数据指纹：数据没变就不重建面板，避免每 2 秒闪一下。 */
+  private String lastRenderSignature;
 
   public TrayService(ProviderKeyRepository providerKeys, ModelRepository models,
                      RequestLogRepository requestLogs, Environment env, ApplicationContext context) {
@@ -244,12 +254,17 @@ public class TrayService {
         hidePanel("toggle");
         return;
       }
+      // 面板因为失焦刚被收起时，这次点击只是「把它点没了」，不该再打开
+      if (System.currentTimeMillis() - hiddenByFocusAt < 350) return;
       hideMenu("opened-panel");
       fillPanel(todayTotals(), providerKeys.findAll());
       positionNearTray(panel);
       panel.setVisible(true);
       panel.toFront();
+      panel.requestFocus();
       lastShownAt = System.currentTimeMillis();
+      // 显示时强制重建一次（内容可能在这期间变了）
+      lastRenderSignature = null;
       log.info("tray: show panel at {},{}", panel.getX(), panel.getY());
     });
   }
@@ -264,10 +279,8 @@ public class TrayService {
   private JWindow buildPanel() {
     JWindow window = new JWindow();
     window.setAlwaysOnTop(true);
-    // 关键：不抢焦点。可获焦的窗口在点托盘图标时会被 Windows Shell 立刻夺回前台，
-    // 于是刚显示就收到 windowLostFocus 自己关掉——表现就是「闪一下就没了」。
-    window.setFocusableWindowState(false);
-    window.setAutoRequestFocus(false);
+    // 可获焦：这样点桌面/别的窗口时能收到失焦事件，面板才会自己收起（用户来点 ✕ 也行）
+    window.setFocusableWindowState(true);
     applyTranslucent(window);
 
     Card card = new Card();
@@ -275,8 +288,27 @@ public class TrayService {
     card.setBorder(BorderFactory.createEmptyBorder(SHADOW + 16, SHADOW + 18, SHADOW + 16, SHADOW + 18));
     card.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
     attachDrag(window, card);
+    card.setFocusable(true);
+    card.addKeyListener(new KeyAdapter() {
+      @Override
+      public void keyPressed(KeyEvent e) {
+        if (e.getKeyCode() == KeyEvent.VK_ESCAPE) hidePanel("esc");
+      }
+    });
     panelBody = card;
     window.setContentPane(card);
+
+    window.addWindowFocusListener(new WindowAdapter() {
+      @Override
+      public void windowLostFocus(WindowEvent e) {
+        if (dragging) return;
+        // 刚显示就报失焦时不要关：点托盘图标那一瞬间焦点还在 Shell 上，
+        // 太早响应会把面板自己关掉（「闪一下」的旧症状）。给它 400ms 站稳。
+        if (System.currentTimeMillis() - lastShownAt < 400) return;
+        hidePanel("focus-lost");
+        hiddenByFocusAt = System.currentTimeMillis();
+      }
+    });
     return window;
   }
 
@@ -285,6 +317,14 @@ public class TrayService {
    */
   private void fillPanel(long[] totals, List<ProviderKey> keys) {
     if (panelBody == null) return;
+
+    // 数据没变就别重建：每 2 秒把整个面板拆了重装，肉眼看到的就是「隔几秒闪一下」
+    int modelCount = models.findAll().size();
+    int modelAvailable = models.findAvailable().size();
+    String signature = signature(totals, keys, modelCount, modelAvailable);
+    if (signature.equals(lastRenderSignature) && panelBody.getComponentCount() > 0) return;
+    lastRenderSignature = signature;
+
     panelBody.removeAll();
 
     // ---- 头部：品牌点 + 标题 + 关闭 ----
@@ -293,7 +333,9 @@ public class TrayService {
     title.add(dot(BRAND, 9), BorderLayout.WEST);
     title.add(label("carpet", 16, INK, Font.BOLD), BorderLayout.CENTER);
     header.add(title, BorderLayout.WEST);
-    JLabel close = label("✕", 15, MUTED, Font.PLAIN);
+    // 用 ×（U+00D7，所有字体都有）而不是 ✕（U+2715，雅黑里没有，会画成方块）
+    JLabel close = label("×", 20, MUTED, Font.PLAIN);
+    close.setBorder(BorderFactory.createEmptyBorder(0, 10, 2, 0));
     close.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
     close.addMouseListener(new MouseAdapter() {
       @Override
@@ -349,20 +391,36 @@ public class TrayService {
 
     // ---- 底部：模型数 + 操作提示 ----
     JPanel footer = transparent(new BorderLayout());
-    footer.add(label("模型 " + models.findAll().size() + " 个 · 可用 " + models.findAvailable().size() + " 个",
-        12, MUTED, Font.PLAIN), BorderLayout.WEST);
-    footer.add(label(baseUrl.replace("http://", ""), 11, MUTED, Font.PLAIN), BorderLayout.EAST);
+    footer.add(label("模型 " + modelCount + " 个 · 可用 " + modelAvailable + " 个", 12, MUTED, Font.PLAIN),
+        BorderLayout.WEST);
+    footer.add(label(baseUrl.replace("http://", ""), 12, MUTED, Font.PLAIN), BorderLayout.EAST);
     panelBody.add(footer);
     panelBody.add(vgap(6));
-    panelBody.add(label("拖动可移动 · 点外面或 ✕ 收起 · 右键图标出菜单", 11, MUTED, Font.PLAIN));
+    panelBody.add(label("拖动可移动 · 点外面或 × 收起", 12, MUTED, Font.PLAIN));
 
     panelBody.revalidate();
     panelBody.repaint();
     if (panel != null) {
-      panel.pack();
-      // 宽度固定，高度随内容；pack() 之后按宽度重设一次即可
-      panel.setSize(PANEL_WIDTH, panel.getSize().height);
+      // 别用 pack()：pack 会重新映射可见窗口，肉眼看就是「闪一下」。
+      // 高度按内容的首选高度重设，宽度固定。
+      int height = panel.getPreferredSize().height;
+      if (panel.getWidth() != PANEL_WIDTH || panel.getHeight() != height) {
+        panel.setSize(PANEL_WIDTH, height);
+        panel.validate();
+      }
     }
+  }
+
+  /** 数据指纹：只有它变了才重建面板内容。 */
+  private static String signature(long[] totals, List<ProviderKey> keys, int modelCount, int availableCount) {
+    StringBuilder sb = new StringBuilder(64);
+    sb.append(totals[0]).append('/').append(totals[1]).append('/').append(totals[2]).append('/')
+        .append(totals[3]).append('|').append(modelCount).append('/').append(availableCount).append('|');
+    for (ProviderKey k : keys) {
+      sb.append(k.providerId()).append(':').append(k.name()).append(':').append(k.health()).append(':')
+          .append(k.failStreak()).append(':').append(k.disabledUntil()).append(';');
+    }
+    return sb.toString();
   }
 
   /** 一个指标：上面是大数字，下面是说明。 */

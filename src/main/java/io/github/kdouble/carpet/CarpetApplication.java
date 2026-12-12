@@ -13,6 +13,10 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 public class CarpetApplication {
 
   public static void main(String[] args) {
+    // 托盘是画在半透明窗口上的：Windows 的彩色次像素抗锯齿（ClearType）在透明背景上会留彩边，
+    // 看起来就是「字花/糊成一团」。换成灰度抗锯齿，物理上更朴素，但小字号清楚得多。
+    // 必须在 AWT 初始化之前设置，所以放在最前面。
+    System.setProperty("awt.useSystemAAFontSettings", "on");
     SpringApplication app = new SpringApplication(CarpetApplication.class);
     // Spring Boot 默认把 java.awt.headless 设成 true，那样托盘永远起不来（GraphicsEnvironment 直接报 headless）。
     // 这里放开，由 TrayService 自己在没有桌面时跳过——有桌面就出图标，没桌面也不影响服务。
