@@ -121,6 +121,8 @@ public class TrayService {
   private boolean dragging;
   /** 面板/菜单刚显示的时间，用来忽略「显示它的那一次点击」本身。 */
   private long lastShownAt;
+  /** 上一次处理左键的时间，用来防抖（一次点击只能切换一次）。 */
+  private long lastToggleAt;
 
   public TrayService(ProviderKeyRepository providerKeys, ModelRepository models,
                      RequestLogRepository requestLogs, Environment env, ApplicationContext context) {
@@ -162,8 +164,7 @@ public class TrayService {
         public void mouseReleased(MouseEvent e) {
           handleTrayMouse(e); // Windows 上弹窗手势常在 released 才报告
         }
-      });
-      tray.add(icon);
+      });      tray.add(icon);
       refresh();
 
       timer = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -181,14 +182,27 @@ public class TrayService {
     }
   }
 
-  /** 托盘图标上的鼠标：右键出菜单，左键开关面板。 */
+  /**
+   * 托盘图标上的鼠标。判定逻辑在 {@link TrayClicks} 里（有单测），这里只负责执行。
+   *
+   * <p>为什么不能两个事件都切换：一次点击会先后送来 pressed 和 released，两边都响应就会
+   * 「显示 → 立刻关掉」，用户看到的就是闪一下。
+   */
   private void handleTrayMouse(MouseEvent e) {
-    if (e.isPopupTrigger()) {
-      showMenu();
-      return;
-    }
-    if (SwingUtilities.isLeftMouseButton(e)) {
-      togglePanel();
+    TrayClicks.Action action =
+        TrayClicks.decide(e.getID(), e.isPopupTrigger(), SwingUtilities.isLeftMouseButton(e));
+    switch (action) {
+      case OPEN_MENU -> showMenu();
+      case TOGGLE_PANEL -> {
+        // 再兜一层：万一某平台把一次点击拆成多条 released，也不会来回抖
+        long now = System.currentTimeMillis();
+        if (now - lastToggleAt < 200) return;
+        lastToggleAt = now;
+        togglePanel();
+      }
+      default -> {
+        // 按下、以及其它按钮：什么都不做
+      }
     }
   }
 
@@ -207,8 +221,8 @@ public class TrayService {
         if (System.currentTimeMillis() - lastShownAt < 250) return;
         // 拖着它移动的时候更不能关
         if (dragging) return;
-        if (panel != null && panel.isVisible() && !hits(panel, e)) panel.setVisible(false);
-        if (menuWindow != null && menuWindow.isVisible() && !hits(menuWindow, e)) menuWindow.setVisible(false);
+        if (panel != null && panel.isVisible() && !hits(panel, e)) hidePanel("outside-click");
+        if (menuWindow != null && menuWindow.isVisible() && !hits(menuWindow, e)) hideMenu("outside-click");
       });
     }, AWTEvent.MOUSE_EVENT_MASK);
   }
@@ -227,16 +241,24 @@ public class TrayService {
     SwingUtilities.invokeLater(() -> {
       if (panel == null) panel = buildPanel();
       if (panel.isVisible()) {
-        panel.setVisible(false);
+        hidePanel("toggle");
         return;
       }
-      hideMenu();
+      hideMenu("opened-panel");
       fillPanel(todayTotals(), providerKeys.findAll());
       positionNearTray(panel);
       panel.setVisible(true);
       panel.toFront();
       lastShownAt = System.currentTimeMillis();
+      log.info("tray: show panel at {},{}", panel.getX(), panel.getY());
     });
+  }
+
+  /** 收起面板，并把「是谁收的」写进日志：万一以后又出现「闪一下」，日志能直接指认。 */
+  private void hidePanel(String reason) {
+    if (panel == null || !panel.isVisible()) return;
+    log.info("tray: hide panel ({})", reason);
+    panel.setVisible(false);
   }
 
   private JWindow buildPanel() {
@@ -276,7 +298,7 @@ public class TrayService {
     close.addMouseListener(new MouseAdapter() {
       @Override
       public void mouseClicked(MouseEvent e) {
-        panel.setVisible(false);
+        hidePanel("close-button");
       }
 
       @Override
@@ -401,7 +423,7 @@ public class TrayService {
 
   private void showMenu() {
     SwingUtilities.invokeLater(() -> {
-      if (panel != null) panel.setVisible(false);
+      if (panel != null) hidePanel("opened-menu");
       if (menuWindow == null) menuWindow = buildMenu();
       menuWindow.pack();
       menuWindow.setSize(menuWindow.getPreferredSize());
@@ -416,7 +438,14 @@ public class TrayService {
       menuWindow.setVisible(true);
       menuWindow.toFront();
       lastShownAt = System.currentTimeMillis();
+      log.info("tray: show menu at {},{}", x, y);
     });
+  }
+
+  private void hideMenu(String reason) {
+    if (menuWindow == null || !menuWindow.isVisible()) return;
+    log.info("tray: hide menu ({})", reason);
+    menuWindow.setVisible(false);
   }
 
   private void hideMenu() {
@@ -465,7 +494,7 @@ public class TrayService {
           @Override
           public void mouseReleased(MouseEvent e) {
             if (!SwingUtilities.isLeftMouseButton(e)) return;
-            hideMenu();
+            hideMenu("item-click");
             action.run();
           }
         });
