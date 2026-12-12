@@ -359,12 +359,11 @@ public class TrayService {
     panelBody.add(label("今日 · " + LocalDate.now(), 12, MUTED, Font.PLAIN));
     panelBody.add(vgap(12));
 
-    // ---- 今日三块指标 ----
-    JPanel metrics = transparent(new BorderLayout(10, 0));
-    metrics.add(metric("请求", String.valueOf(totals[0]), ""), BorderLayout.WEST);
-    metrics.add(metric("tokens", human(totals[1]), ""), BorderLayout.CENTER);
-    metrics.add(metric("花费", money(totals[2]), totals[3] > 0 ? "估算 " + totals[3] + " 次" : ""),
-        BorderLayout.EAST);
+    // ---- 今日三块指标（等宽三列，避免中间那列被挤窄、数字被裁） ----
+    JPanel metrics = transparent(new java.awt.GridLayout(1, 3, 8, 0));
+    metrics.add(metric("请求", String.valueOf(totals[0]), ""));
+    metrics.add(metric("tokens", human(totals[1]), ""));
+    metrics.add(metric("花费", money(totals[2]), totals[3] > 0 ? "估算 " + totals[3] + " 次" : ""));
     panelBody.add(metrics);
     panelBody.add(vgap(14));
     panelBody.add(divider());
