@@ -12,7 +12,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(properties = {
     "carpet.data-dir=target/test-data/app",
     "spring.datasource.hikari.maximum-pool-size=1",
-    "logging.file.name=target/test-data/app/test.log"
+    "logging.file.name=target/test-data/app/test.log",
+    // 测试里不要真的建托盘图标：AWT 的线程会让 Surefire 的 fork 退不出去（白等 30 秒），
+    // 而且每次 mvn test 都会在桌面上闪一下图标
+    "carpet.tray.enabled=false"
 })
 class CarpetApplicationTests {
 

@@ -5,21 +5,32 @@ import io.github.kdouble.carpet.store.repository.ModelRepository;
 import io.github.kdouble.carpet.store.repository.ProviderKeyRepository;
 import io.github.kdouble.carpet.usage.RequestLogRepository;
 import jakarta.annotation.PreDestroy;
+import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Cursor;
 import java.awt.Desktop;
+import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.Graphics;
 import java.awt.Graphics2D;
+import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
 import java.awt.Image;
-import java.awt.MenuItem;
-import java.awt.PopupMenu;
+import java.awt.MouseInfo;
+import java.awt.Point;
+import java.awt.Rectangle;
 import java.awt.RenderingHints;
 import java.awt.SystemTray;
 import java.awt.Toolkit;
 import java.awt.TrayIcon;
+import java.awt.Window;
 import java.awt.datatransfer.StringSelection;
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BufferedImage;
 import java.time.LocalDate;
@@ -28,11 +39,13 @@ import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import javax.swing.BorderFactory;
+import javax.swing.Box;
 import javax.swing.BoxLayout;
-import javax.swing.JFrame;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
-import javax.swing.JScrollPane;
+import javax.swing.JWindow;
 import javax.swing.SwingUtilities;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,10 +57,15 @@ import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 /**
- * 系统托盘（PLAN §3.6）：悬停看今日用量与 Key 健康，点击看状态面板，右键打开管理台。
+ * 系统托盘（PLAN §3.6）：悬停看今日用量与 Key 健康，左键看状态面板，右键出菜单。
+ *
+ * <p><b>为什么全是自绘的 Swing，而不用 AWT 的 {@code PopupMenu}：</b>原生菜单由 Windows 自己渲染，
+ * Java 管不到字体也管不到圆角；更要紧的是中文要经过一次平台编码转换，在 JDK 里很容易变成乱码。
+ * 换成自绘之后，文字是 Java 直接画的 Unicode，圆角、颜色、悬停效果也都能控。
+ *
  * <p>三条硬约束：
  * <ol>
- *   <li>**绝不影响服务**：没有桌面 / 没有托盘 / 权限不足时安静跳过，网关照常跑；</li>
+ *   <li><b>绝不影响服务</b>：没有桌面 / 没有托盘 / 权限不足时安静跳过，网关照常跑；</li>
  *   <li>界面更新在 EDT 上做，数据查询在定时线程里做（Swing 不是线程安全的）；</li>
  *   <li>数据只读，不做任何写库动作——托盘是「看一眼」的地方，不是第二个管理台。</li>
  * </ol>
@@ -55,12 +73,27 @@ import org.springframework.stereotype.Component;
 @Component
 public class TrayService {
   private static final Logger log = LoggerFactory.getLogger(TrayService.class);
+
+  // ---- 配色：与管理台同一套（蓝白）----
   private static final Color BRAND = new Color(0x25, 0x63, 0xEB);
   private static final Color INK = new Color(0x1F, 0x2A, 0x37);
   private static final Color MUTED = new Color(0x6B, 0x72, 0x80);
   private static final Color OK = new Color(0x16, 0xA3, 0x4A);
   private static final Color WARN = new Color(0xD9, 0x77, 0x06);
   private static final Color BAD = new Color(0xDC, 0x26, 0x26);
+  private static final Color BORDER = new Color(0xE5, 0xE9, 0xF2);
+  private static final Color HOVER_BG = new Color(0xF3, 0xF6, 0xFC);
+
+  /** 卡片圆角；阴影留白也要留够，否则圆角会被裁掉。 */
+  private static final int RADIUS = 18;
+  private static final int SHADOW = 10;
+  private static final int PANEL_WIDTH = 384;
+
+  /** 中文字形由这个字体保证；选不到就换下一个，绝不画成方块。 */
+  private static final String SAMPLE_CN = "打开管理台退出复制地址";
+  private static final String[] FONT_CANDIDATES = {
+      "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "SimHei", "Noto Sans CJK SC", "Dialog"
+  };
 
   private final ProviderKeyRepository providerKeys;
   private final ModelRepository models;
@@ -73,9 +106,19 @@ public class TrayService {
 
   private SystemTray tray;
   private TrayIcon icon;
-  private JFrame panel;
+  private JWindow panel;
+  private JWindow menuWindow;
+  private JPanel panelBody;
   private ScheduledExecutorService timer;
   private String baseUrl = "http://127.0.0.1:8787";
+  private String uiFontName = "SansSerif";
+  private boolean translucent = false;
+
+  /** 拖动状态：拖动过程中不能被「失焦就关」误伤。 */
+  private Point dragAnchor;
+  private boolean dragging;
+  /** 刚刚因为失焦被自动收起的时间点，用来避免「点托盘图标把面板关掉又立刻打开」。 */
+  private long hiddenByFocusAt;
 
   public TrayService(ProviderKeyRepository providerKeys, ModelRepository models,
                      RequestLogRepository requestLogs, Environment env, ApplicationContext context) {
@@ -97,18 +140,24 @@ public class TrayService {
       return;
     }
     try {
+      uiFontName = pickUiFont();
+      translucent = supportsTranslucency();
       String port = env.getProperty("local.server.port", env.getProperty("server.port", "8787"));
       // 管理台只允许本机访问，所以托盘里一律用 127.0.0.1（哪怕网关监听在 0.0.0.0）
       baseUrl = "http://127.0.0.1:" + port;
 
       tray = SystemTray.getSystemTray();
-      icon = new TrayIcon(createIcon(tray.getTrayIconSize()), "carpet", buildMenu());
+      icon = new TrayIcon(createIcon(tray.getTrayIconSize()), "carpet");
       icon.setImageAutoSize(true);
-      icon.addActionListener(e -> togglePanel());
       icon.addMouseListener(new MouseAdapter() {
         @Override
-        public void mouseClicked(MouseEvent e) {
-          if (SwingUtilities.isLeftMouseButton(e) && e.getClickCount() == 1) togglePanel();
+        public void mousePressed(MouseEvent e) {
+          handleTrayMouse(e);
+        }
+
+        @Override
+        public void mouseReleased(MouseEvent e) {
+          handleTrayMouse(e); // Windows 上弹窗手势常在 released 才报告
         }
       });
       tray.add(icon);
@@ -120,7 +169,8 @@ public class TrayService {
         return t;
       });
       timer.scheduleWithFixedDelay(this::refreshQuietly, 2, 2, TimeUnit.SECONDS);
-      log.info("tray icon ready; hover for today's usage, click for the status panel");
+      log.info("tray icon ready (font={}, rounded={}); left click = panel, right click = menu", uiFontName,
+          translucent);
     } catch (Throwable t) {
       // 托盘是锦上添花：任何异常都只记一笔，绝不往上抛
       log.warn("tray unavailable ({}); gateway keeps running", t.toString());
@@ -128,37 +178,329 @@ public class TrayService {
     }
   }
 
-  private PopupMenu buildMenu() {
-    PopupMenu menu = new PopupMenu();
+  /** 托盘图标上的鼠标：右键出菜单，左键开关面板。 */
+  private void handleTrayMouse(MouseEvent e) {
+    if (e.isPopupTrigger()) {
+      showMenu();
+      return;
+    }
+    if (SwingUtilities.isLeftMouseButton(e)) {
+      togglePanel();
+    }
+  }
 
-    MenuItem open = new MenuItem("打开管理台");
-    open.addActionListener(e -> browse(baseUrl + "/admin/"));
+  // ============================ 状态面板 ============================
 
-    MenuItem copy = new MenuItem("复制接入地址");
-    copy.addActionListener(e -> {
-      Toolkit.getDefaultToolkit().getSystemClipboard()
-          .setContents(new StringSelection(baseUrl + "/v1"), null);
-      icon.setToolTip("已复制：" + baseUrl + "/v1");
-    });
-
-    MenuItem refresh = new MenuItem("刷新");
-    refresh.addActionListener(e -> refresh());
-
-    MenuItem quit = new MenuItem("退出 carpet");
-    quit.addActionListener(e -> {
-      log.info("tray: exit requested");
-      if (context instanceof org.springframework.context.ConfigurableApplicationContext c) {
-        c.close();
+  private void togglePanel() {
+    SwingUtilities.invokeLater(() -> {
+      if (panel == null) panel = buildPanel();
+      if (panel.isVisible()) {
+        panel.setVisible(false);
+        return;
       }
-      System.exit(0);
+      // 点到托盘图标时面板会先因为失焦被收起；那不是「再点一次要打开」，是一次点击的副作用
+      if (System.currentTimeMillis() - hiddenByFocusAt < 300) return;
+      hideMenu();
+      fillPanel(todayTotals(), providerKeys.findAll());
+      positionNearTray(panel);
+      panel.setVisible(true);
+      panel.toFront();
+      panel.requestFocus();
     });
+  }
 
-    menu.add(open);
-    menu.add(copy);
-    menu.add(refresh);
-    menu.addSeparator();
-    menu.add(quit);
-    return menu;
+  private JWindow buildPanel() {
+    JWindow window = new JWindow();
+    window.setAlwaysOnTop(true);
+    window.setFocusableWindowState(true);
+    applyTranslucent(window);
+
+    Card card = new Card();
+    card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
+    card.setBorder(BorderFactory.createEmptyBorder(SHADOW + 16, SHADOW + 18, SHADOW + 16, SHADOW + 18));
+    card.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+    attachDrag(window, card);
+    panelBody = card;
+    window.setContentPane(card);
+
+    // 点到别处就收起，像正常的托盘弹窗；但拖动过程中不许关
+    window.addWindowFocusListener(new WindowAdapter() {
+      @Override
+      public void windowLostFocus(WindowEvent e) {
+        if (dragging) return;
+        window.setVisible(false);
+        hiddenByFocusAt = System.currentTimeMillis();
+      }
+    });
+    // Esc 也能关
+    card.setFocusable(true);
+    card.addKeyListener(new KeyAdapter() {
+      @Override
+      public void keyPressed(KeyEvent e) {
+        if (e.getKeyCode() == KeyEvent.VK_ESCAPE) window.setVisible(false);
+      }
+    });
+    return window;
+  }
+
+  /**
+   * 面板内容。每次刷新都整体重建：行数会随 Key 数量变化，重建比增量维护简单可靠。
+   */
+  private void fillPanel(long[] totals, List<ProviderKey> keys) {
+    if (panelBody == null) return;
+    panelBody.removeAll();
+
+    // ---- 头部：品牌点 + 标题 + 关闭 ----
+    JPanel header = transparent(new BorderLayout());
+    JPanel title = transparent(new BorderLayout(8, 0));
+    title.add(dot(BRAND, 9), BorderLayout.WEST);
+    title.add(label("carpet", 16, INK, Font.BOLD), BorderLayout.CENTER);
+    header.add(title, BorderLayout.WEST);
+    JLabel close = label("✕", 15, MUTED, Font.PLAIN);
+    close.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+    close.addMouseListener(new MouseAdapter() {
+      @Override
+      public void mouseClicked(MouseEvent e) {
+        panel.setVisible(false);
+      }
+
+      @Override
+      public void mouseEntered(MouseEvent e) {
+        close.setForeground(INK);
+      }
+
+      @Override
+      public void mouseExited(MouseEvent e) {
+        close.setForeground(MUTED);
+      }
+    });
+    header.add(close, BorderLayout.EAST);
+    panelBody.add(header);
+    panelBody.add(vgap(4));
+    panelBody.add(label("今日 · " + LocalDate.now(), 12, MUTED, Font.PLAIN));
+    panelBody.add(vgap(12));
+
+    // ---- 今日三块指标 ----
+    JPanel metrics = transparent(new BorderLayout(10, 0));
+    metrics.add(metric("请求", String.valueOf(totals[0]), ""), BorderLayout.WEST);
+    metrics.add(metric("tokens", human(totals[1]), ""), BorderLayout.CENTER);
+    metrics.add(metric("花费", money(totals[2]), totals[3] > 0 ? "估算 " + totals[3] + " 次" : ""),
+        BorderLayout.EAST);
+    panelBody.add(metrics);
+    panelBody.add(vgap(14));
+    panelBody.add(divider());
+    panelBody.add(vgap(12));
+
+    // ---- 上游 Key ----
+    panelBody.add(sectionTitle("上游 Key", keys.size()));
+    for (int i = 0; i < keys.size() && i < 8; i++) {
+      ProviderKey k = keys.get(i);
+      panelBody.add(vgap(8));
+      panelBody.add(keyRow(k));
+    }
+    if (keys.isEmpty()) {
+      panelBody.add(vgap(6));
+      panelBody.add(label("还没有配上游 Key", 12, BAD, Font.PLAIN));
+    } else if (keys.size() > 8) {
+      panelBody.add(vgap(6));
+      panelBody.add(label("还有 " + (keys.size() - 8) + " 把，去管理台看", 12, MUTED, Font.PLAIN));
+    }
+
+    panelBody.add(vgap(14));
+    panelBody.add(divider());
+    panelBody.add(vgap(10));
+
+    // ---- 底部：模型数 + 操作提示 ----
+    JPanel footer = transparent(new BorderLayout());
+    footer.add(label("模型 " + models.findAll().size() + " 个 · 可用 " + models.findAvailable().size() + " 个",
+        12, MUTED, Font.PLAIN), BorderLayout.WEST);
+    footer.add(label(baseUrl.replace("http://", ""), 11, MUTED, Font.PLAIN), BorderLayout.EAST);
+    panelBody.add(footer);
+    panelBody.add(vgap(6));
+    panelBody.add(label("拖动可移动 · 点空白处收起 · 右键图标出菜单", 11, MUTED, Font.PLAIN));
+
+    panelBody.revalidate();
+    panelBody.repaint();
+    if (panel != null) {
+      panel.pack();
+      // 宽度固定，高度随内容；pack() 之后按宽度重设一次即可
+      panel.setSize(PANEL_WIDTH, panel.getSize().height);
+    }
+  }
+
+  /** 一个指标：上面是大数字，下面是说明。 */
+  private JComponent metric(String caption, String value, String note) {
+    JPanel box = transparent(null);
+    box.setLayout(new BoxLayout(box, BoxLayout.Y_AXIS));
+    JLabel v = label(value, 19, INK, Font.BOLD);
+    box.add(v);
+    box.add(vgap(2));
+    box.add(label(caption, 11, MUTED, Font.PLAIN));
+    if (note != null && !note.isEmpty()) {
+      box.add(vgap(2));
+      box.add(label(note, 10, WARN, Font.PLAIN));
+    }
+    box.setAlignmentY(JComponent.TOP_ALIGNMENT);
+    return box;
+  }
+
+  /** 一行 Key：状态点 + provider/名字，右侧是健康状态文字。 */
+  private JComponent keyRow(ProviderKey k) {
+    JPanel row = transparent(new BorderLayout(8, 0));
+    Color color = stateColor(k);
+    JPanel left = transparent(new BorderLayout(8, 0));
+    left.add(dot(color, 8), BorderLayout.WEST);
+    JPanel text = transparent(null);
+    text.setLayout(new BoxLayout(text, BoxLayout.Y_AXIS));
+    text.add(label(k.providerId() + " / " + k.name(), 12, INK, Font.PLAIN));
+    text.add(label(k.hint(), 11, MUTED, Font.PLAIN));
+    left.add(text, BorderLayout.CENTER);
+    row.add(left, BorderLayout.CENTER);
+    JLabel state = label(stateText(k), 11, color, Font.PLAIN);
+    row.add(state, BorderLayout.EAST);
+    return row;
+  }
+
+  private String stateText(ProviderKey k) {
+    return switch (k.health()) {
+      case ProviderKey.HEALTHY -> "正常";
+      case ProviderKey.HALF_OPEN -> "探活中";
+      case ProviderKey.DEGRADED -> "降级 " + k.failStreak() + " 次";
+      default -> {
+        Long until = k.disabledUntil();
+        long rest = until == null ? 0 : until - System.currentTimeMillis();
+        yield rest > 0 ? "禁用 " + Math.max(1, rest / 60000) + " 分" : "禁用";
+      }
+    };
+  }
+
+  private static Color stateColor(ProviderKey k) {
+    return switch (k.health()) {
+      case ProviderKey.HEALTHY -> OK;
+      case ProviderKey.HALF_OPEN, ProviderKey.DEGRADED -> WARN;
+      default -> BAD;
+    };
+  }
+
+  // ============================ 右键菜单 ============================
+
+  private void showMenu() {
+    SwingUtilities.invokeLater(() -> {
+      if (panel != null) panel.setVisible(false);
+      if (menuWindow == null) menuWindow = buildMenu();
+      menuWindow.pack();
+      menuWindow.setSize(menuWindow.getPreferredSize());
+
+      Point p = MouseInfo.getPointerInfo() == null ? null : MouseInfo.getPointerInfo().getLocation();
+      Rectangle screen = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+      int x = p == null ? screen.x + screen.width - menuWindow.getWidth() - 12 : p.x - menuWindow.getWidth() / 2;
+      int y = p == null ? screen.y + screen.height - menuWindow.getHeight() - 12 : p.y - menuWindow.getHeight() - 8;
+      x = Math.max(screen.x + 8, Math.min(x, screen.x + screen.width - menuWindow.getWidth() - 8));
+      y = Math.max(screen.y + 8, Math.min(y, screen.y + screen.height - menuWindow.getHeight() - 8));
+      menuWindow.setLocation(x, y);
+      menuWindow.setVisible(true);
+      menuWindow.toFront();
+      menuWindow.requestFocus();
+    });
+  }
+
+  private void hideMenu() {
+    if (menuWindow != null) menuWindow.setVisible(false);
+  }
+
+  private JWindow buildMenu() {
+    JWindow window = new JWindow();
+    window.setAlwaysOnTop(true);
+    window.setFocusableWindowState(true);
+    applyTranslucent(window);
+
+    Card card = new Card();
+    card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
+    card.setBorder(BorderFactory.createEmptyBorder(SHADOW + 8, SHADOW + 8, SHADOW + 8, SHADOW + 8));
+    card.add(menuItem("打开管理台", this::openAdmin));
+    card.add(menuItem("复制接入地址", this::copyBaseUrl));
+    card.add(menuGap());
+    card.add(menuItem("刷新状态", this::refresh));
+    card.add(menuGap());
+    card.add(menuItem("退出 carpet", this::exitApp));
+    window.setContentPane(card);
+    window.addWindowFocusListener(new WindowAdapter() {
+      @Override
+      public void windowLostFocus(WindowEvent e) {
+        window.setVisible(false);
+      }
+    });
+    return window;
+  }
+
+  private JComponent menuItem(String text, Runnable action) {
+    JPanel item = new JPanel(new BorderLayout()) {
+      private boolean hover;
+
+      {
+        setOpaque(false);
+        addMouseListener(new MouseAdapter() {
+          @Override
+          public void mouseEntered(MouseEvent e) {
+            hover = true;
+            repaint();
+          }
+
+          @Override
+          public void mouseExited(MouseEvent e) {
+            hover = false;
+            repaint();
+          }
+
+          @Override
+          public void mouseReleased(MouseEvent e) {
+            if (!SwingUtilities.isLeftMouseButton(e)) return;
+            hideMenu();
+            action.run();
+          }
+        });
+        setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+      }
+
+      @Override
+      protected void paintComponent(Graphics g0) {
+        if (!hover) return;
+        Graphics2D g = (Graphics2D) g0.create();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setColor(HOVER_BG);
+        g.fill(new RoundRectangle2D.Float(0, 0, getWidth(), getHeight(), 10, 10));
+        g.dispose();
+      }
+    };
+    item.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
+    item.add(label(text, 13, INK, Font.PLAIN), BorderLayout.CENTER);
+    return item;
+  }
+
+  private JComponent menuGap() {
+    JPanel line = transparent(new BorderLayout());
+    line.setBorder(BorderFactory.createEmptyBorder(5, 6, 5, 6));
+    line.add(divider(), BorderLayout.CENTER);
+    return line;
+  }
+
+  // ============================ 动作 ============================
+
+  private void openAdmin() {
+    browse(baseUrl + "/admin/");
+  }
+
+  private void copyBaseUrl() {
+    Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(baseUrl + "/v1"), null);
+    if (icon != null) icon.setToolTip("已复制：" + baseUrl + "/v1");
+  }
+
+  private void exitApp() {
+    log.info("tray: exit requested");
+    if (context instanceof org.springframework.context.ConfigurableApplicationContext c) {
+      c.close();
+    }
+    System.exit(0);
   }
 
   private void browse(String url) {
@@ -173,7 +515,8 @@ public class TrayService {
     }
   }
 
-  /** 定时刷新：数据查询不占用 EDT。 */
+  // ============================ 数据 ============================
+
   private void refreshQuietly() {
     try {
       refresh();
@@ -183,24 +526,22 @@ public class TrayService {
   }
 
   private void refresh() {
-    String tip = tooltip();
     long[] totals = todayTotals();
     List<ProviderKey> keys = providerKeys.findAll();
+    String tip = tooltip(totals, keys);
     SwingUtilities.invokeLater(() -> {
       if (icon != null) icon.setToolTip(tip);
       if (panel != null && panel.isVisible()) fillPanel(totals, keys);
     });
   }
 
-  private String tooltip() {
-    long[] t = todayTotals();
-    List<ProviderKey> keys = providerKeys.findAll();
+  private String tooltip(long[] t, List<ProviderKey> keys) {
     long usable = keys.stream().filter(k -> !ProviderKey.DISABLED.equals(k.health())).count();
     return String.format("carpet · 今日 %d 次 · %s tokens · %s%s · Key %d/%d 可用",
         t[0], human(t[1]), money(t[2]), t[3] > 0 ? " · 估算 " + t[3] + " 次" : "", usable, keys.size());
   }
 
-  /** [请求数, tokens, 花费, 估算条数] */
+  /** [请求数, tokens, 花费（微单位）, 估算条数] */
   private long[] todayTotals() {
     ZoneId zone = ZoneId.systemDefault();
     long from = LocalDate.now(zone).atStartOfDay(zone).toInstant().toEpochMilli();
@@ -208,101 +549,174 @@ public class TrayService {
     return new long[] {t.requests(), t.totalTokens(), Math.round(t.cost() * 1_000_000), t.estimatedRequests()};
   }
 
-  private void togglePanel() {
-    SwingUtilities.invokeLater(() -> {
-      if (panel == null) panel = buildPanel();
-      if (panel.isVisible()) {
-        panel.setVisible(false);
-        return;
-      }
-      fillPanel(todayTotals(), providerKeys.findAll());
-      panel.pack();
-      panel.setLocationRelativeTo(null);
-      panel.setVisible(true);
-      panel.toFront();
-    });
-  }
+  // ============================ 组件小工具 ============================
 
-  private JFrame buildPanel() {
-    JFrame frame = new JFrame("carpet 状态");
-    frame.setUndecorated(true);
-    frame.setAlwaysOnTop(true);
-    frame.setDefaultCloseOperation(JFrame.HIDE_ON_CLOSE);
-    frame.setContentPane(new JScrollPane(content = new JPanel()));
-    content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
-    content.setBackground(Color.WHITE);
-    content.setBorder(javax.swing.BorderFactory.createEmptyBorder(16, 18, 16, 18));
-    frame.setSize(400, 460);
-    frame.addWindowFocusListener(new java.awt.event.WindowAdapter() {
-      @Override
-      public void windowLostFocus(java.awt.event.WindowEvent e) {
-        frame.setVisible(false); // 点别处就收起，像正常的托盘弹窗
-      }
-    });
-    return frame;
-  }
-
-  private JPanel content;
-
-  private void fillPanel(long[] totals, List<ProviderKey> keys) {
-    if (content == null) return;
-    content.removeAll();
-    content.add(line("carpet", 18, INK, Font.BOLD));
-    content.add(line(baseUrl + "/v1", 12, MUTED, Font.PLAIN));
-    content.add(gap(10));
-    content.add(line("今日", 13, MUTED, Font.BOLD));
-    content.add(line("请求 " + totals[0] + " 次 · " + human(totals[1]) + " tokens", 13, INK, Font.PLAIN));
-    content.add(line("花费 $" + money(totals[2]) + (totals[3] > 0 ? "（含 " + totals[3] + " 次估算）" : ""), 13, INK,
-        Font.PLAIN));
-    content.add(gap(10));
-    content.add(line("上游 Key（" + keys.size() + "）", 13, MUTED, Font.BOLD));
-    if (keys.isEmpty()) {
-      content.add(line("还没有配 Key", 12, BAD, Font.PLAIN));
-    }
-    for (ProviderKey k : keys) {
-      String state = switch (k.health()) {
-        case ProviderKey.HEALTHY -> "正常";
-        case ProviderKey.HALF_OPEN -> "探活中";
-        case ProviderKey.DEGRADED -> "降级（连坏 " + k.failStreak() + " 次）";
-        default -> "禁用" + (k.disabledUntil() != null && k.disabledUntil() > System.currentTimeMillis()
-            ? "，还剩 " + Math.max(1, (k.disabledUntil() - System.currentTimeMillis()) / 60000) + " 分" : "");
-      };
-      Color color = switch (k.health()) {
-        case ProviderKey.HEALTHY -> OK;
-        case ProviderKey.DEGRADED, ProviderKey.HALF_OPEN -> WARN;
-        default -> BAD;
-      };
-      content.add(line("  " + k.providerId() + " / " + k.name() + "  " + k.hint(), 12, INK, Font.PLAIN));
-      content.add(line("    " + state, 12, color, Font.PLAIN));
-    }
-    content.add(gap(10));
-    content.add(line("模型 " + models.findAll().size() + " 个（可用 "
-        + models.findAvailable().size() + "）", 12, MUTED, Font.PLAIN));
-    content.add(gap(6));
-    content.add(line("点击别处收起 · 右键图标打开管理台", 11, MUTED, Font.PLAIN));
-    content.revalidate();
-    content.repaint();
-  }
-
-  private static JLabel line(String text, int size, Color color, int style) {
+  private JLabel label(String text, int size, Color color, int style) {
     JLabel label = new JLabel(text);
-    label.setFont(new Font("Microsoft YaHei", style, size));
+    label.setFont(new Font(uiFontName, style, size));
     label.setForeground(color);
-    label.setAlignmentX(JPanel.LEFT_ALIGNMENT);
+    label.setAlignmentX(JComponent.LEFT_ALIGNMENT);
     return label;
   }
 
-  private static JPanel gap(int h) {
-    JPanel p = new JPanel();
-    p.setPreferredSize(new java.awt.Dimension(1, h));
-    p.setMaximumSize(new java.awt.Dimension(Integer.MAX_VALUE, h));
+  private JLabel sectionTitle(String text, int count) {
+    JLabel label = label(text + (count > 0 ? "（" + count + "）" : ""), 11, MUTED, Font.BOLD);
+    label.setAlignmentX(JComponent.LEFT_ALIGNMENT);
+    return label;
+  }
+
+  private JPanel transparent(java.awt.LayoutManager layout) {
+    JPanel p = new JPanel(layout);
     p.setOpaque(false);
-    p.setAlignmentX(JPanel.LEFT_ALIGNMENT);
+    p.setAlignmentX(JComponent.LEFT_ALIGNMENT);
     return p;
   }
 
+  private JComponent vgap(int h) {
+    return (JComponent) Box.createRigidArea(new Dimension(1, h));
+  }
+
+  private JComponent divider() {
+    JPanel line = new JPanel() {
+      @Override
+      protected void paintComponent(Graphics g) {
+        g.setColor(BORDER);
+        g.fillRect(0, getHeight() / 2, getWidth(), 1);
+      }
+    };
+    line.setOpaque(false);
+    line.setPreferredSize(new Dimension(1, 1));
+    line.setMaximumSize(new Dimension(Integer.MAX_VALUE, 1));
+    line.setAlignmentX(JComponent.LEFT_ALIGNMENT);
+    return line;
+  }
+
+  /** 小圆点：状态色 */
+  private JComponent dot(Color color, int size) {
+    JPanel d = new JPanel() {
+      @Override
+      protected void paintComponent(Graphics g0) {
+        Graphics2D g = (Graphics2D) g0.create();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setColor(color);
+        g.fillOval(0, 0, size, size);
+        g.dispose();
+      }
+    };
+    d.setOpaque(false);
+    d.setPreferredSize(new Dimension(size, size));
+    d.setMaximumSize(new Dimension(size, size));
+    d.setMinimumSize(new Dimension(size, size));
+    return d;
+  }
+
+  /** 可拖动：按住卡片任意空白处移动窗口。 */
+  private void attachDrag(Window window, JComponent handle) {
+    MouseAdapter adapter = new MouseAdapter() {
+      @Override
+      public void mousePressed(MouseEvent e) {
+        dragAnchor = e.getPoint();
+        dragging = true;
+      }
+
+      @Override
+      public void mouseDragged(MouseEvent e) {
+        if (dragAnchor == null) return;
+        Point origin = window.getLocation();
+        window.setLocation(origin.x + e.getX() - dragAnchor.x, origin.y + e.getY() - dragAnchor.y);
+      }
+
+      @Override
+      public void mouseReleased(MouseEvent e) {
+        dragAnchor = null;
+        // 松手后再允许「失焦即关」，否则拖动结束时窗口会被自己关掉
+        SwingUtilities.invokeLater(() -> dragging = false);
+      }
+    };
+    handle.addMouseListener(adapter);
+    handle.addMouseMotionListener(adapter);
+  }
+
+  /** 圆角白卡片 + 投影。窗口本身透明，圆角外面才是真的透明。 */
+  static final class Card extends JPanel {
+    Card() {
+      setOpaque(false);
+    }
+
+    @Override
+    protected void paintComponent(Graphics g0) {
+      Graphics2D g = (Graphics2D) g0.create();
+      g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+      float x = SHADOW;
+      float y = SHADOW;
+      float w = getWidth() - 2f * SHADOW;
+      float h = getHeight() - 2f * SHADOW;
+      // 投影：沿卡片边缘一圈圈往外扩散，越远越淡。
+      // 关键是要跟着卡片的圆角走（半径同步变大），否则外圈就是一个方角暗块——看起来会像「没做圆角」。
+      // 扩散只到 SHADOW-2，最外面 2px 什么都不画，窗口四角才是真透明。
+      for (int k = SHADOW - 2; k >= 1; k--) {
+        int alpha = Math.max(2, 7 - k / 2);
+        g.setColor(new Color(15, 24, 40, alpha));
+        g.fill(new RoundRectangle2D.Float(x - k, y - k + 1, w + 2f * k, h + 2f * k, RADIUS + 2f * k,
+            RADIUS + 2f * k));
+      }
+      g.setColor(Color.WHITE);
+      g.fill(new RoundRectangle2D.Float(x, y, w, h, RADIUS, RADIUS));
+      g.setColor(BORDER);
+      g.draw(new RoundRectangle2D.Float(x + .5f, y + .5f, w - 1, h - 1, RADIUS, RADIUS));
+      g.dispose();
+    }
+  }
+
+  // ============================ 环境适配 ============================
+
+  /** 选一个真的能显示中文的字体：画成方块或乱码都不算过关。 */
+  private static String pickUiFont() {
+    for (String name : FONT_CANDIDATES) {
+      Font font = new Font(name, Font.PLAIN, 12);
+      // getFontName 会回落到别的字体（比如 Dialog），那种情况直接跳过
+      if (!font.getFamily().equalsIgnoreCase(name) && !font.getName().equalsIgnoreCase(name)) continue;
+      if (font.canDisplayUpTo(SAMPLE_CN) == -1) return name;
+    }
+    log.warn("no CJK-capable UI font found; falling back to Dialog (tray text may show boxes)");
+    return Font.DIALOG;
+  }
+
+  private static boolean supportsTranslucency() {
+    try {
+      GraphicsDevice device = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
+      return device.isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.PERPIXEL_TRANSLUCENT);
+    } catch (Throwable t) {
+      return false;
+    }
+  }
+
+  /** 支持逐像素透明才有真圆角；不支持就退回白底方角（能看清就行，不能崩）。 */
+  private void applyTranslucent(Window window) {
+    if (!translucent) return;
+    try {
+      window.setBackground(new Color(0, 0, 0, 0));
+    } catch (Throwable t) {
+      translucent = false;
+      log.debug("per-pixel translucency rejected: {}", t.toString());
+    }
+  }
+
+  /** 面板出现在托盘图标附近（鼠标位置），并夹在可视区域内。 */
+  private void positionNearTray(Window window) {
+    Point p = MouseInfo.getPointerInfo() == null ? null : MouseInfo.getPointerInfo().getLocation();
+    Rectangle screen = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+    int w = window.getWidth();
+    int h = window.getHeight();
+    int x = p == null ? screen.x + screen.width - w - 12 : p.x - w + 24;
+    int y = p == null ? screen.y + screen.height - h - 12 : p.y - h - 10;
+    x = Math.max(screen.x + 8, Math.min(x, screen.x + screen.width - w - 8));
+    y = Math.max(screen.y + 8, Math.min(y, screen.y + screen.height - h - 8));
+    window.setLocation(x, y);
+  }
+
   /** 程序画图标：不额外塞二进制资源，颜色跟着品牌走。 */
-  private static Image createIcon(java.awt.Dimension size) {
+  private static Image createIcon(Dimension size) {
     int s = Math.max(16, size == null ? 24 : size.width);
     BufferedImage image = new BufferedImage(s, s, BufferedImage.TYPE_INT_ARGB);
     Graphics2D g = image.createGraphics();
@@ -325,18 +739,24 @@ public class TrayService {
     return String.format("%.2fM", n / 1_000_000d);
   }
 
-  /** 传入微美元整数，输出可读金额。 */
+  /** 传入微单位金额（百万分之一），输出可读金额。 */
   private static String money(long micro) {
     double d = micro / 1_000_000d;
     if (d == 0) return "0";
-    if (d < 0.01) return String.format("%.6f", d);
+    if (d < 0.01) return String.format("%.4f", d);
     return String.format("%.2f", d);
   }
 
   @PreDestroy
   public void stop() {
+    // 没启动过就什么都不做：哪怕只是一句 SwingUtilities.invokeLater，也会把 AWT/EDT 拉起来，
+    // 然后在 JVM 关机钩子里拖住退出（测试里就是白等 30 秒被 Surefire 强杀）
+    if (timer == null && icon == null && panel == null && menuWindow == null) return;
     if (timer != null) timer.shutdownNow();
     if (icon != null && tray != null) tray.remove(icon);
-    if (panel != null) SwingUtilities.invokeLater(() -> panel.dispose());
+    SwingUtilities.invokeLater(() -> {
+      if (panel != null) panel.dispose();
+      if (menuWindow != null) menuWindow.dispose();
+    });
   }
 }

@@ -917,7 +917,15 @@ groups:
 
 **已知坑**
 
-- **`include_usage` 是我们替上游加的参数**：极个别中转站会因未知参数报 400。真实中转站已实测接受，
+- **托盘为什么不用「原生」菜单**：AWT 的 `PopupMenu` 由 Windows 自己渲染，中文要经过一次平台编码转换，
+  很容易变成乱码，而且字体、圆角、悬停效果一律管不到。现在整个托盘界面是 Swing 自绘
+  （`JWindow` + 圆角 `Card` + 自绘菜单项），文字由 Java 直接画 Unicode。
+  字体用 `Font.canDisplayUpTo("打开管理台退出复制地址")` 挑一个**真能显示中文**的（启动日志会写用了哪个），
+  一个都挑不到时告警而不是画方块。
+- **圆角要靠窗口透明**：卡片圆角是在透明窗口上画出来的。`PERPIXEL_TRANSLUCENT` 不支持时自动退回白底方角
+  （难看但能用，不崩）。投影也必须跟着圆角走、且最外 2px 不画，否则外面一圈是方角暗块——
+  看起来就像「根本没做圆角」。这条有像素级回归测试（`TrayCardTest`：四角 alpha=0、中心纯白、边框略暗）。
+- **`stream_options.include_usage` 是我们替上游加的参数**：极个别中转站会因未知参数报 400。真实中转站已实测接受，
   流式能拿到精确 usage（`p=35 c=18 est=False`）。若哪个上游不认，代价是那一轮退化成估算，请求不会失败。
 - **纯元数据的最后一帧要吞掉**：`choices: []` 只带 usage 的那一帧若转发给客户端，部分严格实现会犯迷糊。
   现在它被网关截留，客户端看到的流与「没加 include_usage」时完全一致（`D3`）。
@@ -1092,6 +1100,7 @@ Error                                 →   response.failed / error
 | 2026-12-05 | v1 | 初稿：P0–P5 路线、技术选型、核心概念与数据模型 |
 | 2026-12-05 | v2 | 定名 `carpet`、落位 `F:\carpet`；按本机实际重定环境（便携 JDK 21、不动全局配置、依赖进 `E:\maven\carpet`）；数据访问由 MyBatis 改为 `JdbcClient`；新增 D9–D12（网页形态、访问边界、接入方式、打包）；P0 加入网关 Key 与 DSH 接入验收；P4 改为 Responses 协议入口；新增 §3.5 UI 规范、§4.9–4.10、§5.4、§10 |
 | 2026-12-05 | v3 | 定下 GitHub 账号 / MIT / 暂不做 Docker；D9 改为「网页管理台 + Java 原生托盘」并新增 §3.6 托盘设计；D13 多协议翻译架构（统一内部模型，三协议六适配器），P4 重写；D4 定为自写迁移器，D5 核对完成（Boot 4.2.0 / Jackson 3）；新增 §2.5 助手写权限清单；局域网开关提前到 P0 可用并加入验收；P3 加入托盘；P5 去掉 Docker；P0 标注「骨架已写、尚未编译」进度 |
+| 2026-12-12 | v3.6 | **托盘重做**：AWT 原生 `PopupMenu`（右键菜单中文乱码、字体圆角不可控）换成 Swing 自绘菜单；状态面板改成圆角卡片 + 投影 + **可拖动** + 失焦收起 + Esc 关闭 + 点托盘不再「关掉又立刻打开」；字体改用 `canDisplayUpTo` 挑真能显示中文的那个（日志 `font=Microsoft YaHei UI, rounded=true`）。新增 `TrayCardTest` 用像素断言圆角（四角 alpha=0 / 中心纯白 / 边框略暗），它也抓出了旧投影「外圈是方角暗块」的 bug。顺带修掉 3 天前就存在的隐性浪费：`@SpringBootTest` 加 `carpet.tray.enabled=false`、`TrayService.stop()` 未启动时直接返回（原来一句 `SwingUtilities.invokeLater` 就把 AWT 拉起来、在关机钩子里拖住 JVM），**构建 35.4s → 7.4s**。测试 64 → **66** |
 | 2026-12-07 | v3.5 | **P3 完成**：`request_log`（V3）+ 异步批量落库、`stream_options.include_usage`（纯 usage 帧截留不转发）、`PriceBook` 成本（缓存不重复计费）、`/api/admin/usage/{summary,recent}`、Vue 3 管理台七页（`web/`，Vite 构建进 jar，`/admin/`）、Java 原生托盘（悬停摘要 / 点击面板 / 右键菜单）、`start.cmd` 改为从运行副本启动避免锁 jar。冒烟 58 → **74 项**（D1–D9 计量、E1–E6 管理台/中断记账/并发/托盘）；单测 54 → **64**。管理台用 headless Edge 逐页 dump DOM 验证过真实数据渲染 |
 | 2026-12-06 | v3.4 | **P2 完成**：`routing_group`/`routing_group_member`（V2 迁移）、`group/名字` 展开候选链、`GuardEvaluator`（requireTools / minContext / maxPriceRatio）、`MODEL_GONE` 区分永久与临时、`X-Fallback` 三件套 + 响应 `model` 改写、`no_usable_candidate` 503 明细。冒烟 47 → **58 项**（C1–C5）；单测 47 → **54**。另修：`start.cmd` 改为先把 jar 复制到 `data\run\carpet.jar` 再启动，否则运行中的 JVM 锁住 jar 会让 `build.cmd package` 失败 |
 | 2026-12-06 | v3.3 | **P1 完成**：`FailureClass`/分类器（状态码→错误码→关键词 + provider 重映射）、健康状态机与指数退避（30s→30min，位阶复用 `fail_streak`）、`priority`→健康档→`weight` 轮询、粘性路由（内存 TTL 30min）、`all_keys_failed` 503 摘要。冒烟 34 → **47 项**（B1–B8，`-Slow` 验 HALF_OPEN）。自测抓出两个设计错：① 冷却到期的 Key 排在最后 → 永远探不到活，等于永久废掉；② 粘性优先于探活（在测试里踩到，属刻意行为但要靠新会话触发）。另：冒烟现在会先探端口，避免连到正在用的实例 |
