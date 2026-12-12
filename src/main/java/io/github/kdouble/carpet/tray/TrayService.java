@@ -5,6 +5,7 @@ import io.github.kdouble.carpet.store.repository.ModelRepository;
 import io.github.kdouble.carpet.store.repository.ProviderKeyRepository;
 import io.github.kdouble.carpet.usage.RequestLogRepository;
 import jakarta.annotation.PreDestroy;
+import java.awt.AWTEvent;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Cursor;
@@ -16,6 +17,7 @@ import java.awt.Graphics2D;
 import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
 import java.awt.Image;
+import java.awt.IllegalComponentStateException;
 import java.awt.MouseInfo;
 import java.awt.Point;
 import java.awt.Rectangle;
@@ -114,11 +116,11 @@ public class TrayService {
   private String uiFontName = "SansSerif";
   private boolean translucent = false;
 
-  /** 拖动状态：拖动过程中不能被「失焦就关」误伤。 */
+  /** 拖动状态：拖动过程中不能被「点到外面就关」误伤。 */
   private Point dragAnchor;
   private boolean dragging;
-  /** 刚刚因为失焦被自动收起的时间点，用来避免「点托盘图标把面板关掉又立刻打开」。 */
-  private long hiddenByFocusAt;
+  /** 面板/菜单刚显示的时间，用来忽略「显示它的那一次点击」本身。 */
+  private long lastShownAt;
 
   public TrayService(ProviderKeyRepository providerKeys, ModelRepository models,
                      RequestLogRepository requestLogs, Environment env, ApplicationContext context) {
@@ -142,6 +144,7 @@ public class TrayService {
     try {
       uiFontName = pickUiFont();
       translucent = supportsTranslucency();
+      installOutsideClickWatcher();
       String port = env.getProperty("local.server.port", env.getProperty("server.port", "8787"));
       // 管理台只允许本机访问，所以托盘里一律用 127.0.0.1（哪怕网关监听在 0.0.0.0）
       baseUrl = "http://127.0.0.1:" + port;
@@ -189,6 +192,35 @@ public class TrayService {
     }
   }
 
+  /**
+   * 点面板外面的地方就收起。
+   *
+   * <p>窗口不可获焦（为了不闪），所以收不到「失焦」事件，只能自己看鼠标：AWT 的全局监听能看到
+   * 本进程窗口上的点击。点别的应用的窗口这里收不到——这是 AWT 的边界，代价就是那种情况下
+   * 面板会留在原地，再点一次托盘图标即可收起。宁可「偶尔要手动关」，也不要「刚开就自己关」。
+   */
+  private void installOutsideClickWatcher() {
+    Toolkit.getDefaultToolkit().addAWTEventListener(event -> {
+      if (!(event instanceof MouseEvent e) || e.getID() != MouseEvent.MOUSE_PRESSED) return;
+      SwingUtilities.invokeLater(() -> {
+        // 把面板弹出来的那一次点击本身不算「点在外面」
+        if (System.currentTimeMillis() - lastShownAt < 250) return;
+        // 拖着它移动的时候更不能关
+        if (dragging) return;
+        if (panel != null && panel.isVisible() && !hits(panel, e)) panel.setVisible(false);
+        if (menuWindow != null && menuWindow.isVisible() && !hits(menuWindow, e)) menuWindow.setVisible(false);
+      });
+    }, AWTEvent.MOUSE_EVENT_MASK);
+  }
+
+  private static boolean hits(Window window, MouseEvent e) {
+    try {
+      return window.getBounds().contains(e.getLocationOnScreen());
+    } catch (IllegalComponentStateException notShowing) {
+      return false;
+    }
+  }
+
   // ============================ 状态面板 ============================
 
   private void togglePanel() {
@@ -198,21 +230,22 @@ public class TrayService {
         panel.setVisible(false);
         return;
       }
-      // 点到托盘图标时面板会先因为失焦被收起；那不是「再点一次要打开」，是一次点击的副作用
-      if (System.currentTimeMillis() - hiddenByFocusAt < 300) return;
       hideMenu();
       fillPanel(todayTotals(), providerKeys.findAll());
       positionNearTray(panel);
       panel.setVisible(true);
       panel.toFront();
-      panel.requestFocus();
+      lastShownAt = System.currentTimeMillis();
     });
   }
 
   private JWindow buildPanel() {
     JWindow window = new JWindow();
     window.setAlwaysOnTop(true);
-    window.setFocusableWindowState(true);
+    // 关键：不抢焦点。可获焦的窗口在点托盘图标时会被 Windows Shell 立刻夺回前台，
+    // 于是刚显示就收到 windowLostFocus 自己关掉——表现就是「闪一下就没了」。
+    window.setFocusableWindowState(false);
+    window.setAutoRequestFocus(false);
     applyTranslucent(window);
 
     Card card = new Card();
@@ -222,24 +255,6 @@ public class TrayService {
     attachDrag(window, card);
     panelBody = card;
     window.setContentPane(card);
-
-    // 点到别处就收起，像正常的托盘弹窗；但拖动过程中不许关
-    window.addWindowFocusListener(new WindowAdapter() {
-      @Override
-      public void windowLostFocus(WindowEvent e) {
-        if (dragging) return;
-        window.setVisible(false);
-        hiddenByFocusAt = System.currentTimeMillis();
-      }
-    });
-    // Esc 也能关
-    card.setFocusable(true);
-    card.addKeyListener(new KeyAdapter() {
-      @Override
-      public void keyPressed(KeyEvent e) {
-        if (e.getKeyCode() == KeyEvent.VK_ESCAPE) window.setVisible(false);
-      }
-    });
     return window;
   }
 
@@ -317,7 +332,7 @@ public class TrayService {
     footer.add(label(baseUrl.replace("http://", ""), 11, MUTED, Font.PLAIN), BorderLayout.EAST);
     panelBody.add(footer);
     panelBody.add(vgap(6));
-    panelBody.add(label("拖动可移动 · 点空白处收起 · 右键图标出菜单", 11, MUTED, Font.PLAIN));
+    panelBody.add(label("拖动可移动 · 点外面或 ✕ 收起 · 右键图标出菜单", 11, MUTED, Font.PLAIN));
 
     panelBody.revalidate();
     panelBody.repaint();
@@ -400,7 +415,7 @@ public class TrayService {
       menuWindow.setLocation(x, y);
       menuWindow.setVisible(true);
       menuWindow.toFront();
-      menuWindow.requestFocus();
+      lastShownAt = System.currentTimeMillis();
     });
   }
 
@@ -411,7 +426,8 @@ public class TrayService {
   private JWindow buildMenu() {
     JWindow window = new JWindow();
     window.setAlwaysOnTop(true);
-    window.setFocusableWindowState(true);
+    window.setFocusableWindowState(false);
+    window.setAutoRequestFocus(false);
     applyTranslucent(window);
 
     Card card = new Card();
@@ -424,12 +440,6 @@ public class TrayService {
     card.add(menuGap());
     card.add(menuItem("退出 carpet", this::exitApp));
     window.setContentPane(card);
-    window.addWindowFocusListener(new WindowAdapter() {
-      @Override
-      public void windowLostFocus(WindowEvent e) {
-        window.setVisible(false);
-      }
-    });
     return window;
   }
 
