@@ -234,8 +234,13 @@ public final class ResponsesCodec {
     private int outputIndex = -1;
     private String openType;
     private String openItemId;
+    private String openCallId;
+    private String openToolName;
+    private Integer openToolIndex;
     private final StringBuilder textBuffer = new StringBuilder();
     private final Map<Integer, StringBuilder> toolBuffers = new LinkedHashMap<>();
+    /** 已完成的 output 条目（response.completed 里要带全量 output，客户端从那里读最终结果）。 */
+    private final List<Object> completedOutput = new ArrayList<>();
 
     StreamWriter(OutputStream out, String actualModel) {
       this.out = out;
@@ -312,6 +317,9 @@ public final class ResponsesCodec {
       outputIndex++;
       openType = "function_call";
       openItemId = "fc_" + id();
+      openCallId = s.id();
+      openToolName = s.name();
+      openToolIndex = s.index();
       toolBuffers.put(s.index(), new StringBuilder());
       Map<String, Object> item = new LinkedHashMap<>();
       item.put("type", "function_call");
@@ -346,6 +354,9 @@ public final class ResponsesCodec {
       if (!responseCreated) ensureResponseCreated(null);
       String status = "length".equals(d.finishReason()) ? "incomplete" : "completed";
       Map<String, Object> response = baseResponse(actualModel, status, d.usage());
+      // response.completed 必须带全量 output——客户端（Codex）从最终事件里读模型说了什么、
+      // 叫了哪些工具，没有 output 就等于「模型什么都没干」
+      response.put("output", List.copyOf(completedOutput));
       if ("incomplete".equals(status)) {
         response.put("incomplete_details", Map.of("reason", "max_output_tokens"));
       }
@@ -378,12 +389,27 @@ public final class ResponsesCodec {
         item.put("status", "completed");
         item.put("content", List.of(Map.of("type", "output_text", "text", text, "annotations", List.of())));
         itemDone(outputIndex, item);
+        completedOutput.add(item);
       } else if ("function_call".equals(openType)) {
-        event("response.output_item.done", Map.of("output_index", outputIndex, "item",
-            Map.of("type", "function_call", "id", openItemId, "status", "completed")));
+        // function_call 的 done 条目**必须**带 call_id / name / arguments——
+        // Codex 从这里读工具调用，缺了就「看不到」模型在叫它做什么
+        StringBuilder buf = openToolIndex == null ? null : toolBuffers.get(openToolIndex);
+        String fullArgs = buf == null ? "" : buf.toString();
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("type", "function_call");
+        item.put("id", openItemId);
+        item.put("call_id", openCallId);
+        item.put("name", openToolName);
+        item.put("arguments", fullArgs);
+        item.put("status", "completed");
+        itemDone(outputIndex, item);
+        completedOutput.add(item);
       }
       openType = null;
       openItemId = null;
+      openCallId = null;
+      openToolName = null;
+      openToolIndex = null;
     }
 
     private void itemAdded(int index, Map<String, Object> item) {
