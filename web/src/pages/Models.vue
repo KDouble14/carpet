@@ -22,6 +22,7 @@ const importSaving = ref(false);
 const remoteList = ref([]);          // 拉回来的 [{id, exists}]（exists=本地已登记）
 const remoteChecked = reactive({});  // id → true/false
 const remoteKeyName = ref('');       // 用哪把 Key 拉的（显示用）
+const staleList = ref([]);           // 本地有、上游没有的（失效模型）
 
 const modal = ref(false);
 const editingId = ref('');
@@ -63,6 +64,7 @@ async function load() {
 function openImport() {
   importProviderId.value = providerFilter.value || providers.value[0]?.id || '';
   remoteList.value = [];
+  staleList.value = [];
   Object.keys(remoteChecked).forEach((k) => delete remoteChecked[k]);
   remoteKeyName.value = '';
   importModal.value = true;
@@ -73,17 +75,23 @@ async function doFetchRemote() {
   if (!importProviderId.value) return;
   importFetching.value = true;
   remoteList.value = [];
+  staleList.value = [];
   try {
     const fetched = await fetchRemoteModels(importProviderId.value);
     remoteKeyName.value = fetched.keyName;
-    const existing = new Set(models.value.map((m) => m.id));
     const pid = importProviderId.value;
+    // 本页此刻登记着的这个 Provider 的模型（拿全量，不能只拿当前过滤后的——导入要看全）
+    const all = providerFilter.value === pid ? models.value : await listModels(pid);
+    const existing = new Set(all.map((m) => m.id));
     remoteList.value = fetched.models.map((id) => ({
       id,
       exists: existing.has(`${pid}/${id}`),
     }));
     // 默认勾上所有本地还没有的
     for (const m of remoteList.value) remoteChecked[m.id] = !m.exists;
+    // 反向：本地有、上游没有 → 失效模型（删 Key 换分组后常见），提示清理
+    const remoteIds = new Set(fetched.models);
+    staleList.value = all.filter((m) => !remoteIds.has(m.modelId));
   } catch (e) {
     toastError(e);
   } finally {
@@ -112,6 +120,34 @@ async function importSelected() {
   importModal.value = false;
   if (ok) await load();
   toast(fail ? `导入 ${ok} 个，失败 ${fail} 个` : `已导入 ${ok} 个模型`);
+}
+
+/** 清理本地登记了、但上游已经没有的模型（删 Key / 换分组后的残留）。 */
+async function cleanupStale() {
+  const stale = staleList.value;
+  if (!stale.length) return;
+  const ok = await confirmAction({
+    title: `清理 ${stale.length} 个失效模型？`,
+    message: `这些模型还登记在 carpet 里，但上游已经不提供了（用 Key「${remoteKeyName.value}」拉的）：\n${stale
+      .map((m) => m.modelId)
+      .join('、')}\n\n删除后调用方将看不到它们。`,
+    confirmText: '删除',
+  });
+  if (!ok) return;
+  importSaving.value = true;
+  let done = 0;
+  for (const m of stale) {
+    try {
+      await deleteModel(`${importProviderId.value}/${m.modelId}`);
+      done++;
+    } catch {
+      /* 单个失败继续删下一个 */
+    }
+  }
+  importSaving.value = false;
+  staleList.value = [];
+  await load();
+  toast(done ? `已清理 ${done} 个失效模型` : '清理失败，请手动删除');
 }
 
 function capabilities(model) {
@@ -456,6 +492,18 @@ onMounted(load);
         </label>
       </div>
 
+      <!-- 本地有、上游没有的：删 Key / 换分组后的残留，一键清理 -->
+      <div v-if="staleList.length" class="stale-box">
+        <div class="stale-head">
+          <span>上游已不提供、但本地还登记着 {{ staleList.length }} 个：</span>
+          <button class="btn btn-sm" type="button" :disabled="importSaving" @click="cleanupStale">清理这些</button>
+        </div>
+        <div class="stale-rows">
+          <code v-for="m in staleList" :key="m.modelId" class="mono">{{ m.modelId }}</code>
+        </div>
+        <span class="hint">按这把 Key 能看到的模型算的；如果池子里其他 Key 还能用它们，就别清理。</span>
+      </div>
+
       <template #footer>
         <button class="btn" type="button" :disabled="importFetching" @click="doFetchRemote">重新拉取</button>
         <button class="btn" type="button" @click="importModal = false">取消</button>
@@ -519,5 +567,38 @@ onMounted(load);
 
 .remote-row .mono {
   font-size: 12px;
+}
+
+/* 失效模型（本地有、上游没有） */
+.stale-box {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid #f3dcc8;
+  border-radius: var(--cp-radius-sm);
+  background: #fdf7f0;
+}
+
+.stale-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #9a6b2f;
+}
+
+.stale-rows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 0;
+}
+
+.stale-rows .mono {
+  font-size: 11px;
+  padding: 2px 6px;
+  background: #f6e8d8;
+  border-radius: 4px;
+  color: #7a5526;
 }
 </style>

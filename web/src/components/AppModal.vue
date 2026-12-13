@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, onMounted } from 'vue';
+import { onBeforeUnmount, onMounted, ref } from 'vue';
 
 defineProps({
   title: { type: String, default: '' },
@@ -13,13 +13,28 @@ function onKeydown(event) {
   if (event.key === 'Escape') emit('close');
 }
 
+// 修「拖选文本滑出弹窗会误关」：mousedown 在遮罩上才算点外面。
+// 只在遮罩上按下、又在遮罩上松开才关——从弹窗里拖出去选文本不会误触。
+const downOnMask = ref(false);
+function onMaskMousedown(event) {
+  downOnMask.value = event.target === event.currentTarget;
+}
+function onMaskMouseup(event) {
+  if (downOnMask.value && event.target === event.currentTarget) emit('close');
+  downOnMask.value = false;
+}
+
 onMounted(() => window.addEventListener('keydown', onKeydown));
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="modal-mask" @click.self="emit('close')">
+    <div
+      class="modal-mask"
+      @mousedown="onMaskMousedown"
+      @mouseup="onMaskMouseup"
+    >
       <div class="modal" :style="{ width }" role="dialog" aria-modal="true" :aria-label="title">
         <header class="modal-head">
           <h2>{{ title }}</h2>
