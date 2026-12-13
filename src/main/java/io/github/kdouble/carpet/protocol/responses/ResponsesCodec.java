@@ -117,6 +117,25 @@ public final class ResponsesCodec {
       return;
     }
     switch (type) {
+      case "reasoning" -> {
+        // 思考模式：模型上一轮的推理记录。DeepSeek 要求把它带回去（reasoning_content），
+        // 否则多轮对话时报 400。summary 数组里每条是 {type: summary_text, text}
+        StringBuilder text = new StringBuilder();
+        JsonNode summary = item.get("summary");
+        if (summary != null && summary.isArray()) {
+          for (JsonNode s : summary) {
+            String t = str(s, "text");
+            if (t != null) text.append(t);
+          }
+        }
+        // 也认 content 字段（有的客户端把全文放这里）
+        if (text.length() == 0 && item.get("content") != null && item.get("content").isString()) {
+          text.append(item.get("content").asString());
+        }
+        if (text.length() > 0) {
+          messages.add(new Canonical.Msg("assistant", List.of(new Canonical.Reasoning(text.toString()))));
+        }
+      }
       case "function_call" -> {
         // 模型之前发起的工具调用（assistant 侧的记录）
         messages.add(new Canonical.Msg("assistant", List.of(new Canonical.ToolCall(
@@ -238,6 +257,7 @@ public final class ResponsesCodec {
     private String openToolName;
     private Integer openToolIndex;
     private final StringBuilder textBuffer = new StringBuilder();
+    private final StringBuilder reasoningBuffer = new StringBuilder();
     private final Map<Integer, StringBuilder> toolBuffers = new LinkedHashMap<>();
     /** 已完成的 output 条目（response.completed 里要带全量 output，客户端从那里读最终结果）。 */
     private final List<Object> completedOutput = new ArrayList<>();
@@ -289,13 +309,32 @@ public final class ResponsesCodec {
     private void reasoningDelta(Canonical.ReasoningDelta d) {
       if (d.text() == null || d.text().isEmpty()) return;
       ensureResponseCreated(null);
-      ensureTextItemOpen();
+      ensureReasoningItemOpen();
+      reasoningBuffer.append(d.text());
       event("response.reasoning_summary_text.delta", Map.of(
           "item_id", openItemId, "output_index", outputIndex, "summary_index", 0, "delta", d.text()));
     }
 
+    /** DeepSeek 思考模式的 reasoning 必须是独立的 output 条目（type=reasoning），
+     *  客户端（Codex）下一轮才会把它带回来，DeepSeek 才认。 */
+    private void ensureReasoningItemOpen() {
+      if ("reasoning".equals(openType)) return;
+      closeCurrentItem();
+      outputIndex++;
+      openType = "reasoning";
+      openItemId = "rs_" + id();
+      Map<String, Object> item = new LinkedHashMap<>();
+      item.put("type", "reasoning");
+      item.put("id", openItemId);
+      item.put("status", "in_progress");
+      item.put("summary", List.of());
+      itemAdded(outputIndex, item);
+    }
+
     private void ensureTextItemOpen() {
-      if (openType != null) return;
+      if ("message".equals(openType)) return;
+      // reasoning 条目还开着的话先关掉——text 必须是自己的 message 条目
+      closeCurrentItem();
       outputIndex++;
       openType = "message";
       openItemId = "msg_" + id();
@@ -375,7 +414,16 @@ public final class ResponsesCodec {
 
     private void closeCurrentItem() {
       if (openType == null) return;
-      if ("message".equals(openType)) {
+      if ("reasoning".equals(openType)) {
+        String text = reasoningBuffer.toString();
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("type", "reasoning");
+        item.put("id", openItemId);
+        item.put("status", "completed");
+        item.put("summary", List.of(Map.of("type", "summary_text", "text", text)));
+        itemDone(outputIndex, item);
+        completedOutput.add(item);
+      } else if ("message".equals(openType)) {
         String text = textBuffer.toString();
         event("response.output_text.done", Map.of(
             "item_id", openItemId, "output_index", outputIndex, "content_index", 0, "text", text));

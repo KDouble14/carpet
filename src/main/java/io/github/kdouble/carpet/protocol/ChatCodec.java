@@ -71,6 +71,7 @@ public final class ChatCodec {
     return canonicalChoice;
   }
 
+  /** 规范消息 → chat 的 messages 数组。 */
   private static List<Object> encodeMessages(Canonical.Req req) {
     List<Object> out = new ArrayList<>();
     if (!req.system().isEmpty()) {
@@ -79,7 +80,9 @@ public final class ChatCodec {
       sys.put("content", String.join("\n\n", req.system()));
       out.add(sys);
     }
-    for (Canonical.Msg msg : req.messages()) {
+    // 协议翻译可能拆出多条连续 assistant（reasoning 条目 + function_call 条目），
+    // 但 DeepSeek 等上游要求一轮只有一条 assistant 消息——先合并
+    for (Canonical.Msg msg : mergeAssistantRuns(req.messages())) {
       if ("tool".equals(msg.role())) {
         // chat 协议里工具结果必须是独立的 role=tool 消息，一条一个
         for (Canonical.Block b : msg.blocks()) {
@@ -96,6 +99,7 @@ public final class ChatCodec {
       one.put("role", msg.role());
       List<Object> toolCalls = new ArrayList<>();
       StringBuilder flat = new StringBuilder();
+      StringBuilder reasoning = new StringBuilder();
       List<Object> parts = new ArrayList<>();
       boolean hasImage = false;
       for (Canonical.Block b : msg.blocks()) {
@@ -113,6 +117,10 @@ public final class ChatCodec {
           part.put("type", "image_url");
           part.put("image_url", url);
           parts.add(part);
+        } else if (b instanceof Canonical.Reasoning r) {
+          // DeepSeek 的思考模式：上一轮 assistant 消息里的 reasoning_content 必须带回去，
+          // 否则上游报 400「The reasoning_content in the thinking mode must be passed back」
+          if (r.text() != null) reasoning.append(r.text());
         } else if (b instanceof Canonical.ToolCall call) {
           Map<String, Object> fn = new LinkedHashMap<>();
           fn.put("name", call.name());
@@ -124,9 +132,28 @@ public final class ChatCodec {
           toolCalls.add(tc);
         }
       }
+      if (reasoning.length() > 0 && "assistant".equals(msg.role())) {
+        one.put("reasoning_content", reasoning.toString());
+      }
       one.put("content", hasImage ? parts : (flat.length() == 0 && !toolCalls.isEmpty() ? null : flat.toString()));
       if (!toolCalls.isEmpty()) one.put("tool_calls", toolCalls);
       out.add(one);
+    }
+    return out;
+  }
+
+  /** 把连续的 assistant 消息合成一条（reasoning_content 和 tool_calls 必须在同一条消息里，DeepSeek 的要求）。 */
+  static List<Canonical.Msg> mergeAssistantRuns(List<Canonical.Msg> messages) {
+    List<Canonical.Msg> out = new ArrayList<>();
+    for (Canonical.Msg msg : messages) {
+      if (!out.isEmpty() && "assistant".equals(msg.role()) && "assistant".equals(out.getLast().role())) {
+        Canonical.Msg prev = out.removeLast();
+        List<Canonical.Block> blocks = new ArrayList<>(prev.blocks());
+        blocks.addAll(msg.blocks());
+        out.add(new Canonical.Msg("assistant", blocks));
+      } else {
+        out.add(msg);
+      }
     }
     return out;
   }
