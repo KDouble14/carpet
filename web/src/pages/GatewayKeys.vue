@@ -9,6 +9,7 @@ import {
   deleteGatewayKey,
   listGatewayKeys,
   listModels,
+  revealGatewayKey,
   updateGatewayKey,
 } from '../api.js';
 import { copyText } from '../utils/clipboard.js';
@@ -17,6 +18,10 @@ import { formatDateTime, formatRelativeTime, formatUsd, toIntOrNull, toNumberOrN
 const keys = ref([]);
 const loading = ref(false);
 const error = ref('');
+
+// 「眼睛」：key.id → 完整明文。null / 未设置 = 打码状态。
+const revealed = reactive({});
+const revealing = ref('');
 
 const modal = ref(false);
 const editingId = ref('');
@@ -246,6 +251,36 @@ async function toggleKey(key) {
   }
 }
 
+/** 眼睛按钮：切换打码 / 显示完整 Key。第一次点会请求后端解密，之后就缓存着。 */
+async function toggleReveal(key) {
+  if (revealed[key.id]) {
+    delete revealed[key.id];
+    return;
+  }
+  if (revealing.value) return;
+  revealing.value = key.id;
+  try {
+    const result = await revealGatewayKey(key.id);
+    revealed[key.id] = result.token;
+  } catch (e) {
+    toastError(e);
+  } finally {
+    revealing.value = '';
+  }
+}
+
+/** 复制按钮：把完整 Key 复制到剪贴板（必须先点开才能复制）。 */
+async function copyToken(key) {
+  const token = revealed[key.id];
+  if (!token) return;
+  try {
+    await copyText(token);
+    toast('已复制');
+  } catch {
+    toast('复制失败，请手动选中复制', 'error');
+  }
+}
+
 async function removeKey(key) {
   const ok = await confirmAction({
     title: '删除网关 Key',
@@ -331,7 +366,29 @@ onMounted(() => {
                 <div>{{ key.name }}</div>
                 <div class="hint mono">{{ key.id }}</div>
               </td>
-              <td class="mono">{{ key.tokenHint }}</td>
+              <td>
+                <div class="key-cell">
+                  <code v-if="revealed[key.id]" class="mono key-full">{{ revealed[key.id] }}</code>
+                  <code v-else class="mono">{{ key.tokenHint }}</code>
+                  <button
+                    class="btn btn-sm btn-icon"
+                    type="button"
+                    :title="revealed[key.id] ? '隐藏' : '查看完整 Key'"
+                    @click="toggleReveal(key)"
+                  >
+                    {{ revealed[key.id] ? '隐藏' : '查看' }}
+                  </button>
+                  <button
+                    v-if="revealed[key.id]"
+                    class="btn btn-sm btn-icon"
+                    type="button"
+                    title="复制完整 Key"
+                    @click="copyToken(key)"
+                  >
+                    复制
+                  </button>
+                </div>
+              </td>
               <td>
                 <ToggleSwitch
                   :model-value="key.enabled"
@@ -489,6 +546,23 @@ onMounted(() => {
 </template>
 
 <style scoped>
+/* ---------- Key 列（打码 / 显示完整 / 复制） ---------- */
+
+.key-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.key-full {
+  font-size: 11px;
+  color: var(--cp-text-1);
+  background: var(--cp-primary-soft);
+  padding: 2px 6px;
+  border-radius: 4px;
+  word-break: break-all;
+}
+
 /* ---------- 列表页里的模型 chip ---------- */
 
 .model-chips {

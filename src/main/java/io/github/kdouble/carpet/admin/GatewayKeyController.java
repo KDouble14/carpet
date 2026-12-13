@@ -1,10 +1,12 @@
 package io.github.kdouble.carpet.admin;
 
 import io.github.kdouble.carpet.common.ApiException;
+import io.github.kdouble.carpet.store.crypto.CryptoService;
 import io.github.kdouble.carpet.store.crypto.TokenHash;
 import io.github.kdouble.carpet.store.entity.GatewayKey;
 import io.github.kdouble.carpet.store.repository.GatewayKeyRepository;
 import java.util.List;
+import java.util.Map;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -18,7 +20,9 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * /api/admin/gateway-keys —— 发给客户端的 cp_xxx。
- * 明文只在创建时的响应里出现一次（库里只有 SHA-256 哈希），丢了就重新生成一把。
+ * <p>明文存两处：创建响应里出现一次（和原来一样），另外从 V4 起在库里存一份加密的明文，
+ * 管理台可以随时「看一眼」（{@code GET /{id}/token}）。这个接口在 {@code /api/admin/**} 下，
+ * 只允许 loopback 访问，所以不会泄露到局域网。
  */
 @RestController
 @RequestMapping("/api/admin/gateway-keys")
@@ -35,18 +39,33 @@ public class GatewayKeyController {
     }
   }
 
-  /** token 只在这一个响应里出现。 */
+  /** token 只在这两个响应里出现：创建 + 显式 reveal。 */
   public record CreatedKey(GatewayKeyView key, String token) {}
 
-  private final GatewayKeyRepository gatewayKeys;
+  public record RevealedToken(String id, String name, String token) {}
 
-  public GatewayKeyController(GatewayKeyRepository gatewayKeys) {
+  private final GatewayKeyRepository gatewayKeys;
+  private final CryptoService crypto;
+
+  public GatewayKeyController(GatewayKeyRepository gatewayKeys, CryptoService crypto) {
     this.gatewayKeys = gatewayKeys;
+    this.crypto = crypto;
   }
 
   @GetMapping
   public List<GatewayKeyView> list() {
     return gatewayKeys.findAll().stream().map(GatewayKeyView::of).toList();
+  }
+
+  /** 看一眼完整 Key（管理台的「眼睛」按钮）。旧 Key（V4 之前创建）没有存密文，给个明确的提示。 */
+  @GetMapping("/{id}/token")
+  public RevealedToken reveal(@PathVariable String id) {
+    GatewayKey k = get(id);
+    if (k.tokenCipher() == null || k.tokenCipher().length == 0) {
+      throw ApiException.badRequest("token_not_stored",
+          "这把 Key 创建于「明文存储」功能上线之前，看不了；删掉重建一把即可（调用方只需要换一次 Key）");
+    }
+    return new RevealedToken(k.id(), k.name(), crypto.decrypt(k.tokenCipher()));
   }
 
   @PostMapping
@@ -56,6 +75,7 @@ public class GatewayKeyController {
     long now = Admin.now();
     GatewayKey k = new GatewayKey(
         Admin.newId("gk"), name, TokenHash.sha256Hex(token), TokenHash.hint(token),
+        crypto.encrypt(token),
         Admin.firstNonNull(in.enabled(), Boolean.TRUE),
         Admin.blankToNull(in.allowedModels()), in.dailyTokenLimit(), in.dailyCostLimit(),
         null, now, now);
@@ -69,7 +89,7 @@ public class GatewayKeyController {
     GatewayKey k = new GatewayKey(
         old.id(),
         Admin.firstNonNull(Admin.blankToNull(in.name()), old.name()),
-        old.tokenHash(), old.tokenHint(),
+        old.tokenHash(), old.tokenHint(), old.tokenCipher(),
         Admin.firstNonNull(in.enabled(), old.enabled()),
         // 允许模型：null/未传 = 不改；空串 = 明确清空（否则「改成不限制」永远改不掉）
         in.allowedModels() == null ? old.allowedModels() : Admin.blankToNull(in.allowedModels()),

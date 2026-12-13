@@ -136,6 +136,10 @@ export const deleteGroup = (id) =>
 
 export const listGatewayKeys = () => request('/api/admin/gateway-keys');
 
+/** 「眼睛」按钮：拿一把 Key 的完整明文（后端解密，loopback-only）。 */
+export const revealGatewayKey = (id) =>
+  request(`/api/admin/gateway-keys/${encodeURIComponent(id)}/token`);
+
 export const createGatewayKey = (body) =>
   request('/api/admin/gateway-keys', { method: 'POST', body });
 

@@ -10,10 +10,11 @@ import org.springframework.stereotype.Repository;
 
 @Repository
 public class GatewayKeyRepository {
-  static final String COLS = "id, name, token_hash, token_hint, enabled, allowed_models, daily_token_limit, "
-      + "daily_cost_limit, last_used_at, created_at, updated_at";
+  static final String COLS = "id, name, token_hash, token_hint, token_cipher, enabled, allowed_models, "
+      + "daily_token_limit, daily_cost_limit, last_used_at, created_at, updated_at";
   static final RowMapper<GatewayKey> MAPPER = (rs, i) -> new GatewayKey(
       rs.getString("id"), rs.getString("name"), rs.getString("token_hash"), rs.getString("token_hint"),
+      rs.getBytes("token_cipher"),
       rs.getInt("enabled") == 1, rs.getString("allowed_models"),
       Rows.longOrNull(rs, "daily_token_limit"), Rows.doubleOrNull(rs, "daily_cost_limit"),
       Rows.longOrNull(rs, "last_used_at"), rs.getLong("created_at"), rs.getLong("updated_at"));
@@ -39,14 +40,15 @@ public class GatewayKeyRepository {
 
   public void insert(GatewayKey k) {
     db.sql("""
-        INSERT INTO gateway_key (id, name, token_hash, token_hint, enabled, allowed_models, daily_token_limit,
-                                 daily_cost_limit, last_used_at, created_at, updated_at)
-        VALUES (:id, :name, :tokenHash, :tokenHint, :enabled, :allowedModels, :dailyTokenLimit,
+        INSERT INTO gateway_key (id, name, token_hash, token_hint, token_cipher, enabled, allowed_models,
+                                 daily_token_limit, daily_cost_limit, last_used_at, created_at, updated_at)
+        VALUES (:id, :name, :tokenHash, :tokenHint, :tokenCipher, :enabled, :allowedModels, :dailyTokenLimit,
                 :dailyCostLimit, :lastUsedAt, :createdAt, :updatedAt)
         """).paramSource(source(k)).update();
   }
 
   public void update(GatewayKey k) {
+    // token 三列（hash / hint / cipher）只在创建时写入，更新时不碰
     db.sql("""
         UPDATE gateway_key
            SET name = :name, enabled = :enabled, allowed_models = :allowedModels,
@@ -69,6 +71,7 @@ public class GatewayKeyRepository {
         .addValue("name", k.name())
         .addValue("tokenHash", k.tokenHash())
         .addValue("tokenHint", k.tokenHint())
+        .addValue("tokenCipher", k.tokenCipher())
         .addValue("enabled", k.enabled() ? 1 : 0)
         .addValue("allowedModels", k.allowedModels())
         .addValue("dailyTokenLimit", k.dailyTokenLimit())
