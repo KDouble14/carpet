@@ -59,8 +59,12 @@ public class ModelController {
     return ResponseEntity.status(HttpStatus.CREATED).body(m);
   }
 
-  @PutMapping("/{id}")
-  public ModelRow update(@PathVariable String id, @RequestBody ModelIn in) {
+  // 模型的 id 形如 "xf/deepseek-flash"（providerId/modelId），天然带斜杠。
+  // 单段路由 + encodeURIComponent(%2F) 会被 Tomcat 拒绝（400）；拆成两段就不会。
+  @PutMapping("/{providerId}/{modelId}")
+  public ModelRow update(@PathVariable String providerId, @PathVariable String modelId,
+      @RequestBody ModelIn in) {
+    String id = providerId + "/" + modelId;
     ModelRow old = models.find(id)
         .orElseThrow(() -> ApiException.notFound("model_not_found", "model '" + id + "' does not exist"));
     ModelRow m = fromIn(old.id(), old.providerId(), old.modelId(), in, old.createdAt(), Admin.now());
@@ -68,8 +72,9 @@ public class ModelController {
     return m;
   }
 
-  @DeleteMapping("/{id}")
-  public ResponseEntity<Void> delete(@PathVariable String id) {
+  @DeleteMapping("/{providerId}/{modelId}")
+  public ResponseEntity<Void> delete(@PathVariable String providerId, @PathVariable String modelId) {
+    String id = providerId + "/" + modelId;
     if (models.find(id).isEmpty()) {
       throw ApiException.notFound("model_not_found", "model '" + id + "' does not exist");
     }

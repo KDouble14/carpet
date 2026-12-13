@@ -111,11 +111,14 @@ export const listModels = (providerId) =>
 
 export const createModel = (body) => request('/api/admin/models', { method: 'POST', body });
 
+// 模型 id 形如 "xf/deepseek-flash"（provider/modelId），自带一个斜杠。
+// encodeURIComponent 会把 / 变成 %2F，Tomcat 直接拒绝（400）——所以**不编码**，
+// 让后端的 @{PutMapping("/{providerId}/{modelId}")} 两段路由去接。
 export const updateModel = (id, body) =>
-  request(`/api/admin/models/${encodeURIComponent(id)}`, { method: 'PUT', body });
+  request(`/api/admin/models/${id}`, { method: 'PUT', body });
 
 export const deleteModel = (id) =>
-  request(`/api/admin/models/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  request(`/api/admin/models/${id}`, { method: 'DELETE' });
 
 /* ---------- Routing Groups（路由组 / 跨模型降级） ---------- */
 
