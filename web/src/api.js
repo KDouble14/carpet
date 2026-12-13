@@ -109,6 +109,10 @@ export const deleteProviderKey = (id) =>
 export const listModels = (providerId) =>
   request(`/api/admin/models${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`);
 
+/** 去上游中转站拉「能用什么模型」（GET {base_url}/models）。 */
+export const fetchRemoteModels = (providerId) =>
+  request(`/api/admin/models/remote?providerId=${encodeURIComponent(providerId)}`);
+
 export const createModel = (body) => request('/api/admin/models', { method: 'POST', body });
 
 // 模型 id 形如 "xf/deepseek-flash"（provider/modelId），自带一个斜杠。

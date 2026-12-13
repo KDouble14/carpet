@@ -5,7 +5,7 @@ import Badge from '../components/Badge.vue';
 import ToggleSwitch from '../components/ToggleSwitch.vue';
 import { confirmAction } from '../composables/confirm.js';
 import { toast, toastError } from '../composables/toast.js';
-import { createModel, deleteModel, listModels, listProviders, updateModel } from '../api.js';
+import { createModel, deleteModel, fetchRemoteModels, listModels, listProviders, updateModel } from '../api.js';
 import { formatInt, formatPrice, toIntOrNull, toNumberOrNull } from '../utils/format.js';
 
 const models = ref([]);
@@ -13,6 +13,15 @@ const providers = ref([]);
 const providerFilter = ref('');
 const loading = ref(false);
 const error = ref('');
+
+/* ---------- 从上游拉取模型 ---------- */
+const importModal = ref(false);
+const importProviderId = ref('');
+const importFetching = ref(false);
+const importSaving = ref(false);
+const remoteList = ref([]);          // 拉回来的 [{id, exists}]（exists=本地已登记）
+const remoteChecked = reactive({});  // id → true/false
+const remoteKeyName = ref('');       // 用哪把 Key 拉的（显示用）
 
 const modal = ref(false);
 const editingId = ref('');
@@ -47,6 +56,62 @@ async function load() {
   } finally {
     loading.value = false;
   }
+}
+
+/* ---------- 从上游拉取模型 ---------- */
+
+function openImport() {
+  importProviderId.value = providerFilter.value || providers.value[0]?.id || '';
+  remoteList.value = [];
+  Object.keys(remoteChecked).forEach((k) => delete remoteChecked[k]);
+  remoteKeyName.value = '';
+  importModal.value = true;
+  if (importProviderId.value) doFetchRemote();
+}
+
+async function doFetchRemote() {
+  if (!importProviderId.value) return;
+  importFetching.value = true;
+  remoteList.value = [];
+  try {
+    const fetched = await fetchRemoteModels(importProviderId.value);
+    remoteKeyName.value = fetched.keyName;
+    const existing = new Set(models.value.map((m) => m.id));
+    const pid = importProviderId.value;
+    remoteList.value = fetched.models.map((id) => ({
+      id,
+      exists: existing.has(`${pid}/${id}`),
+    }));
+    // 默认勾上所有本地还没有的
+    for (const m of remoteList.value) remoteChecked[m.id] = !m.exists;
+  } catch (e) {
+    toastError(e);
+  } finally {
+    importFetching.value = false;
+  }
+}
+
+async function importSelected() {
+  const selected = remoteList.value.filter((m) => remoteChecked[m.id] && !m.exists);
+  if (!selected.length) {
+    importModal.value = false;
+    return;
+  }
+  importSaving.value = true;
+  let ok = 0;
+  let fail = 0;
+  for (const m of selected) {
+    try {
+      await createModel({ providerId: importProviderId.value, modelId: m.id });
+      ok++;
+    } catch {
+      fail++;
+    }
+  }
+  importSaving.value = false;
+  importModal.value = false;
+  if (ok) await load();
+  toast(fail ? `导入 ${ok} 个，失败 ${fail} 个` : `已导入 ${ok} 个模型`);
 }
 
 function capabilities(model) {
@@ -212,6 +277,7 @@ onMounted(load);
         <button class="btn" type="button" :disabled="loading" @click="load">
           {{ loading ? '刷新中…' : '刷新' }}
         </button>
+        <button class="btn" type="button" @click="openImport">从上游拉取</button>
         <button class="btn btn-primary" type="button" @click="openCreate">新建模型</button>
       </div>
     </div>
@@ -361,6 +427,48 @@ onMounted(load);
         </button>
       </template>
     </AppModal>
+
+    <!-- 从上游拉取模型 -->
+    <AppModal v-if="importModal" title="从上游拉取模型" width="560px" @close="importModal = false">
+      <label class="field">
+        <span class="field-label">Provider</span>
+        <select v-model="importProviderId" class="select" @change="doFetchRemote">
+          <option v-for="p in providers" :key="p.id" :value="p.id">
+            {{ p.name || p.id }}（{{ p.id }}）
+          </option>
+        </select>
+        <span v-if="remoteKeyName" class="hint">用 Key「{{ remoteKeyName }}」拉的</span>
+      </label>
+
+      <div v-if="importFetching" class="empty">正在问上游…</div>
+      <div v-else-if="!remoteList.length" class="empty">
+        选一个 Provider，carpet 会去它的 /models 接口问「能用什么模型」。
+      </div>
+      <div v-else class="remote-list">
+        <div class="remote-head">
+          <span>勾选要导入的模型（已登记的标灰、不可选）：</span>
+          <span class="hint">{{ remoteList.filter((m) => remoteChecked[m.id]).length }} / {{ remoteList.length }}</span>
+        </div>
+        <label v-for="m in remoteList" :key="m.id" class="remote-row" :class="{ exists: m.exists }">
+          <input v-model="remoteChecked[m.id]" type="checkbox" :disabled="m.exists" />
+          <code class="mono">{{ m.id }}</code>
+          <span v-if="m.exists" class="hint">已登记</span>
+        </label>
+      </div>
+
+      <template #footer>
+        <button class="btn" type="button" :disabled="importFetching" @click="doFetchRemote">重新拉取</button>
+        <button class="btn" type="button" @click="importModal = false">取消</button>
+        <button
+          class="btn btn-primary"
+          type="button"
+          :disabled="importSaving || importFetching || !remoteList.some((m) => remoteChecked[m.id] && !m.exists)"
+          @click="importSelected"
+        >
+          {{ importSaving ? '导入中…' : '导入勾选的' }}
+        </button>
+      </template>
+    </AppModal>
   </div>
 </template>
 
@@ -370,5 +478,46 @@ onMounted(load);
   flex-wrap: wrap;
   gap: 18px;
   padding: 8px 0 2px;
+}
+
+/* ---------- 从上游拉取 ---------- */
+
+.remote-list {
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--cp-border);
+  border-radius: var(--cp-radius-sm);
+  padding: 6px;
+}
+
+.remote-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 8px 8px;
+  font-size: 12px;
+  color: var(--cp-text-2);
+}
+
+.remote-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.remote-row:hover {
+  background: #f7f9fd;
+}
+
+.remote-row.exists {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.remote-row .mono {
+  font-size: 12px;
 }
 </style>

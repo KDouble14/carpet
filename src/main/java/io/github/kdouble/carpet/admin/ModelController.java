@@ -28,15 +28,23 @@ public class ModelController {
 
   private final ModelRepository models;
   private final ProviderRepository providers;
+  private final RemoteModelsFetcher remoteModels;
 
-  public ModelController(ModelRepository models, ProviderRepository providers) {
+  public ModelController(ModelRepository models, ProviderRepository providers, RemoteModelsFetcher remoteModels) {
     this.models = models;
     this.providers = providers;
+    this.remoteModels = remoteModels;
   }
 
   @GetMapping
   public List<ModelRow> list(@RequestParam(required = false) String providerId) {
     return providerId == null || providerId.isBlank() ? models.findAll() : models.findByProvider(providerId);
+  }
+
+  /** 去上游拉「能用什么模型」（管理台导入用）。 */
+  @GetMapping("/remote")
+  public RemoteModelsFetcher.Fetched remote(@RequestParam String providerId) {
+    return remoteModels.fetch(providerId);
   }
 
   @PostMapping
