@@ -416,7 +416,7 @@ pre {
 .table td {
   padding: 10px;
   border-bottom: 1px solid #f0f3f9;
-  vertical-align: top;
+  vertical-align: middle;
 }
 
 .table tbody tr:hover {
