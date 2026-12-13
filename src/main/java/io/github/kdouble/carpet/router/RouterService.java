@@ -114,6 +114,8 @@ public class RouterService {
 
       Set<String> tried = new HashSet<>();
       boolean nextCandidate = false;
+      boolean sawModelGone = false;
+      boolean gonePermanent = false;
       int index = 0;
       while (!nextCandidate) {
         KeySelector.Selected selected = keySelector.pick(provider.id(), sessionId, tried);
@@ -154,32 +156,29 @@ public class RouterService {
         FailureClass cls = classifier.classify(up.status(), err, remap);
         if (cls == null) cls = FailureClass.UPSTREAM;
 
-        if (!cls.blamesKey()) {
+        if (!cls.blamesKey() && cls != FailureClass.MODEL_GONE) {
           log.warn("[{}] upstream {} for {} -> {} (not retried on this model): {}", traceId, up.status(), model.id(),
               cls, preview(err));
-          if (cls == FailureClass.MODEL_GONE) {
-            boolean permanent = classifier.modelGonePermanently(up.status(), err);
-            if (permanent) {
-              models.setAvailable(model.id(), false, System.currentTimeMillis());
-              log.warn("[{}] model {} marked unavailable (MODEL_GONE, {}); moving to next candidate", traceId,
-                  model.id(), up.status());
-            } else {
-              log.warn("[{}] model {} looks temporarily unavailable ({}); NOT marking it, trying next candidate",
-                  traceId, model.id(), up.status());
-            }
-            // 记下这次终态响应：万一后面没有候选了，客户端看到的就是它
-            terminal = up;
-            terminalBody = err;
-            terminalModel = model;
-            terminalKey = key;
-            terminalIndex = index;
-            failures.add(new Failure(model.id(), index, key.hint(), cls, up.status(), preview(err)));
-            nextCandidate = true;
-            continue;
-          }
           // REQUEST / CONTEXT_OVERFLOW：换模型也没用，直接回给客户端
           return new Outcome(new UpstreamResponse(up.status(), up.contentType(), null), err, model, key, index,
               failures);
+        }
+
+        if (cls == FailureClass.MODEL_GONE) {
+          // new-api 系中转站：「No available channel for model X under group Y」说的是**这把 Key 的分组**
+          // 没有该模型的渠道，换一把 Key 很可能就有——先把池子里其他 Key 都试完再判模型的死刑。
+          boolean permanent = classifier.modelGonePermanently(up.status(), err);
+          terminal = up;
+          terminalBody = err;
+          terminalModel = model;
+          terminalKey = key;
+          terminalIndex = index;
+          failures.add(new Failure(model.id(), index, key.hint(), cls, up.status(), preview(err)));
+          sawModelGone = true;
+          gonePermanent = permanent;
+          log.warn("[{}] upstream {} for {} -> MODEL_GONE on key#{} ({}); trying other keys before giving up",
+              traceId, up.status(), model.id(), index, key.hint());
+          continue; // 回到 key 循环：pick() 返回 null（池子试完）时自然退出
         }
 
         ProviderKey after = keyHealth.failure(key, cls);
@@ -191,6 +190,12 @@ public class RouterService {
 
       if (!nextCandidate) {
         log.warn("[{}] no usable key left for {} ({} failures so far)", traceId, model.id(), failures.size());
+        // 池子里的 Key 全试完了还是 MODEL_GONE → 模型确实不在这个 Provider 上，可以判死刑了
+        if (sawModelGone && gonePermanent) {
+          models.setAvailable(model.id(), false, System.currentTimeMillis());
+          log.warn("[{}] model {} marked unavailable (ALL keys said MODEL_GONE); moving to next candidate", traceId,
+              model.id());
+        }
       }
     }
 
