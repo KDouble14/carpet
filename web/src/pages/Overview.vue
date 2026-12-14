@@ -463,6 +463,10 @@ function gotoProviders() {
   window.location.hash = '#/providers';
 }
 
+function gotoSnippets() {
+  window.location.hash = '#/snippets';
+}
+
 watch([inFlight, keyNodes], () => nextTick(scheduleMeasure));
 
 onMounted(async () => {
@@ -651,6 +655,11 @@ onBeforeUnmount(() => {
           本机调用不需要 apiKey；给局域网的人用需要 <code>cp_</code> 开头的网关 Key（在「网关 Key」页生成）。
         </p>
         <pre class="code-block">curl {{ baseUrl }}/models</pre>
+        <div class="snippets-link">
+          <button class="btn btn-sm btn-primary" type="button" @click="gotoSnippets">
+            查看各工具的接入片段（Codex / Claude Code / SDK）
+          </button>
+        </div>
       </section>
     </div>
     <!-- 实时流向：客户端 → carpet → 上游 Key -->
@@ -1416,6 +1425,10 @@ onBeforeUnmount(() => {
   font-size: 13px;
   line-height: 1.7;
   color: var(--cp-text-2);
+}
+
+.snippets-link {
+  margin-top: 12px;
 }
 
 .baseurl-note code {

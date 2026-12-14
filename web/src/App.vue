@@ -7,6 +7,7 @@ import Groups from './pages/Groups.vue';
 import GatewayKeys from './pages/GatewayKeys.vue';
 import Usage from './pages/Usage.vue';
 import Chat from './pages/Chat.vue';
+import Snippets from './pages/Snippets.vue';
 import ToastHost from './components/ToastHost.vue';
 import ConfirmHost from './components/ConfirmHost.vue';
 import { getStatus } from './api.js';
@@ -24,6 +25,7 @@ const ROUTES = [
   { key: 'gateway-keys', label: '网关 Key', title: '网关 Key', component: GatewayKeys },
   { key: 'usage', label: '用量与成本', title: '用量与成本', component: Usage },
   { key: 'chat', label: '自测对话', title: '自测对话', component: Chat },
+  { key: 'snippets', label: '接入片段', title: '接入片段', component: Snippets },
 ];
 
 function normalizeHash(hash) {

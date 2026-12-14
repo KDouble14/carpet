@@ -14,6 +14,7 @@ import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
+import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
 import java.awt.Image;
@@ -27,6 +28,8 @@ import java.awt.Toolkit;
 import java.awt.TrayIcon;
 import java.awt.Window;
 import java.awt.datatransfer.StringSelection;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
@@ -297,6 +300,7 @@ public class TrayService {
     });
     panelBody = card;
     window.setContentPane(card);
+    attachDpiAdapt(window);
 
     window.addWindowFocusListener(new WindowAdapter() {
       @Override
@@ -702,9 +706,39 @@ public class TrayService {
     return d;
   }
 
+  /**
+   * 跨显示器 DPI 适配：窗口从缩放比例 A 的显示器拖到缩放比例 B 的显示器时，
+   * AWT 会保留物理像素尺寸但换用新的逻辑坐标系——原来的 400 逻辑像素在 150% 屏上
+   * 只剩 267 逻辑像素宽，内容右、下两边直接被裁掉。
+   * 修法：窗口所在 GraphicsConfiguration 变了（换屏了）就按逻辑尺寸重新 setSize，
+   * AWT 会自己把逻辑尺寸换算成新屏幕的物理像素。
+   */
+  private void attachDpiAdapt(Window window) {
+    window.addComponentListener(new ComponentAdapter() {
+      private GraphicsConfiguration lastConfig;
+
+      @Override
+      public void componentMoved(ComponentEvent e) {
+        GraphicsConfiguration gc = window.getGraphicsConfiguration();
+        if (gc == null || gc.equals(lastConfig)) return;
+        boolean first = lastConfig == null;
+        lastConfig = gc;
+        if (first) return; // 初始定位不算「换屏」
+        Dimension pref = window.getPreferredSize();
+        if (pref.width <= 0 || pref.height <= 0) return;
+        SwingUtilities.invokeLater(() -> {
+          if (!window.isShowing()) return;
+          window.setSize(pref.width, pref.height);
+          window.validate();
+          window.repaint();
+          log.debug("dpi adapt: re-sized to {}x{} on monitor change", pref.width, pref.height);
+        });
+      }
+    });
+  }
+
   /** 可拖动：按住卡片任意空白处移动窗口。 */
-  private void attachDrag(Window window, JComponent handle) {
-    MouseAdapter adapter = new MouseAdapter() {
+  private void attachDrag(Window window, JComponent handle) {    MouseAdapter adapter = new MouseAdapter() {
       @Override
       public void mousePressed(MouseEvent e) {
         dragAnchor = e.getPoint();
