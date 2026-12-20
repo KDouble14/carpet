@@ -200,16 +200,37 @@ const keyNodes = computed(() =>
       disabledUntil: Number(key.disabledUntil) || 0,
       active: Boolean(live && live.count),
       reverse: live?.phase === 'RECEIVING',
-      models: rows.map((model) => ({
-        id: model.id,
-        modelId: model.modelId,
-        name: model.displayName || model.modelId,
-        available: model.available !== false,
-        live: Boolean(live && live.models.has(model.modelId)),
-      })),
+      models: rows
+        .map((model) => ({
+          id: model.id,
+          modelId: model.modelId,
+          name: model.displayName || model.modelId,
+          available: model.available !== false,
+          live: Boolean(live && live.models.has(model.modelId)),
+        }))
+        // 正在用的排最前（「使用中」的绿标签跟第一行），其余保持登记顺序
+        .sort((a, b) => Number(b.live) - Number(a.live)),
     };
   }),
 );
+
+/* ---------- 流向图 Key 卡片的模型折叠（默认 4 个，其余点开） ---------- */
+
+const MODEL_PREVIEW = 4;
+// keyId -> 是否展开。默认折叠
+const expandedModels = reactive({});
+
+function shownModels(node) {
+  return expandedModels[node.id] ? node.models : node.models.slice(0, MODEL_PREVIEW);
+}
+
+function hiddenModelCount(node) {
+  return Math.max(0, node.models.length - MODEL_PREVIEW);
+}
+
+function toggleModels(nodeId) {
+  expandedModels[nodeId] = !expandedModels[nodeId];
+}
 
 /* ---------- 中间 carpet 节点要展示的东西 ---------- */
 
@@ -782,7 +803,7 @@ onBeforeUnmount(() => {
 
               <ul v-if="node.models.length" class="model-list">
                 <li
-                  v-for="model in node.models"
+                  v-for="model in shownModels(node)"
                   :key="model.id"
                   class="model-row"
                   :class="{ 'is-live': model.live, 'is-off': !model.available }"
@@ -794,10 +815,21 @@ onBeforeUnmount(() => {
                     :muted="!model.available"
                   />
                   <span class="model-name">{{ model.name }}</span>
-                  <span v-if="model.live" class="model-dot"></span>
+                  <span v-if="model.live" class="model-live-badge">使用中</span>
                 </li>
               </ul>
-              <p v-else class="model-empty">这个 Provider 下还没有登记模型</p>
+              <button
+                v-if="hiddenModelCount(node)"
+                class="model-toggle"
+                type="button"
+                @click="toggleModels(node.id)"
+              >
+                {{ expandedModels[node.id]
+                  ? '收起'
+                  : `展开其余 ${hiddenModelCount(node)} 个模型`
+                }}
+              </button>
+              <p v-else-if="!node.models.length" class="model-empty">这个 Provider 下还没有登记模型</p>
             </article>
           </div>
         </div>
@@ -1201,32 +1233,41 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.model-dot {
+/* 「使用中」绿标签：当前正被请求的模型 */
+.model-live-badge {
   flex: none;
-  width: 6px;
-  height: 6px;
   margin-left: auto;
-  border-radius: 50%;
-  background: var(--cp-primary);
-  animation: model-pulse 1.4s ease-in-out infinite;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--cp-ok-soft);
+  color: var(--cp-ok);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+/* 「展开其余 N 个」折叠按钮 */
+.model-toggle {
+  margin-top: 6px;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cp-text-3);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.model-toggle:hover {
+  background: var(--cp-primary-soft);
+  color: var(--cp-primary);
 }
 
 .model-empty {
   margin-top: 8px;
   font-size: 12px;
   color: var(--cp-text-3);
-}
-
-@keyframes model-pulse {
-  0%,
-  100% {
-    opacity: 0.5;
-    transform: scale(0.85);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.25);
-  }
 }
 
 /* ---------- 连线与水流 ---------- */
@@ -1449,9 +1490,8 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  /* 关掉流动动画，但活跃链路的高亮 / 竖条 / 圆点都留着 */
+  /* 关掉流动动画，但活跃链路的高亮 / 竖条都留着 */
   .wire-flow,
-  .model-dot,
   .row-new {
     animation: none;
   }
@@ -1459,10 +1499,6 @@ onBeforeUnmount(() => {
   /* 光点停在起点会像个孤立的圆点，干脆不画；静态虚线已经能表达「这条链路是活的」 */
   .wire-head {
     display: none;
-  }
-
-  .model-dot {
-    opacity: 1;
   }
 
   .node-client:hover,

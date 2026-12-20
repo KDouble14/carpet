@@ -1,5 +1,6 @@
 package io.github.kdouble.carpet.tray;
 
+import io.github.kdouble.carpet.admin.UpstreamQuotaService;
 import io.github.kdouble.carpet.store.entity.ProviderKey;
 import io.github.kdouble.carpet.store.repository.ModelRepository;
 import io.github.kdouble.carpet.store.repository.ProviderKeyRepository;
@@ -48,6 +49,7 @@ import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JComponent;
+import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JWindow;
@@ -101,7 +103,7 @@ public class TrayService {
    */
   private static final String SAMPLE_CN =
       "打开管理台退出复制地址×·：，（）→今日正常探活中降级禁用分钟请求花费模型可用拖动条收起刷新状态"
-          + "还没有配上游把去管理看估算次第";
+          + "还没有配上游把去管理看估算次第剩余总美元不支";
   private static final String[] FONT_CANDIDATES = {
       "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "SimHei", "Noto Sans CJK SC", "Dialog"
   };
@@ -109,6 +111,7 @@ public class TrayService {
   private final ProviderKeyRepository providerKeys;
   private final ModelRepository models;
   private final RequestLogRepository requestLogs;
+  private final UpstreamQuotaService quotas;
   private final Environment env;
   private final ApplicationContext context;
 
@@ -120,6 +123,8 @@ public class TrayService {
   private JWindow panel;
   private JWindow menuWindow;
   private JPanel panelBody;
+  /** 面板的隐形属主：无属主的 JWindow 在 Windows 上要不到焦点，失焦收起就永远不触发。 */
+  private JFrame ownerFrame;
   private ScheduledExecutorService timer;
   private String baseUrl = "http://127.0.0.1:8787";
   private String uiFontName = "SansSerif";
@@ -138,10 +143,12 @@ public class TrayService {
   private String lastRenderSignature;
 
   public TrayService(ProviderKeyRepository providerKeys, ModelRepository models,
-                     RequestLogRepository requestLogs, Environment env, ApplicationContext context) {
+                     RequestLogRepository requestLogs, UpstreamQuotaService quotas, Environment env,
+                     ApplicationContext context) {
     this.providerKeys = providerKeys;
     this.models = models;
     this.requestLogs = requestLogs;
+    this.quotas = quotas;
     this.env = env;
     this.context = context;
   }
@@ -280,7 +287,9 @@ public class TrayService {
   }
 
   private JWindow buildPanel() {
-    JWindow window = new JWindow();
+    // 无属主的 JWindow 在 Windows 上拿不到焦点（requestFocus 静默失败），
+    // 于是「点外面收起」从来不会触发——给它配一个隐形属主窗口，焦点路径才通。
+    JWindow window = new JWindow(trayOwner());
     window.setAlwaysOnTop(true);
     // 可获焦：这样点桌面/别的窗口时能收到失焦事件，面板才会自己收起（用户来点 ✕ 也行）
     window.setFocusableWindowState(true);
@@ -305,15 +314,45 @@ public class TrayService {
     window.addWindowFocusListener(new WindowAdapter() {
       @Override
       public void windowLostFocus(WindowEvent e) {
-        if (dragging) return;
-        // 刚显示就报失焦时不要关：点托盘图标那一瞬间焦点还在 Shell 上，
-        // 太早响应会把面板自己关掉（「闪一下」的旧症状）。给它 400ms 站稳。
-        if (System.currentTimeMillis() - lastShownAt < 400) return;
-        hidePanel("focus-lost");
-        hiddenByFocusAt = System.currentTimeMillis();
+        maybeHideOnBlur("focus-lost");
+      }
+    });
+    // 失焦（点别的应用窗口）之外，点桌面/任务栏不会产生「焦点转移」事件，
+    // 但会让面板失去「激活」——补一个 deactivated 监听兜住这类点击。
+    window.addWindowListener(new WindowAdapter() {
+      @Override
+      public void windowDeactivated(WindowEvent e) {
+        maybeHideOnBlur("deactivated");
       }
     });
     return window;
+  }
+
+  /** 失焦/失活统一收口：带防抖和拖动保护。 */
+  private void maybeHideOnBlur(String reason) {
+    if (dragging) return;
+    // 刚显示就报失焦时不要关：点托盘图标那一瞬间焦点还在 Shell 上，
+    // 太早响应会把面板自己关掉（「闪一下」的旧症状）。给它 400ms 站稳。
+    if (System.currentTimeMillis() - lastShownAt < 400) return;
+    if (panel == null || !panel.isVisible()) return;
+    hidePanel(reason);
+    hiddenByFocusAt = System.currentTimeMillis();
+  }
+
+  /**
+   * 面板的隐形属主。0×0、UTILITY 类型、不出任务栏； Swing 用它把 JWindow 挂进正常的
+   * 窗口层级，requestFocus 才真的能拿到焦点。
+   */
+  private JFrame trayOwner() {
+    if (ownerFrame == null) {
+      JFrame f = new JFrame();
+      f.setUndecorated(true);
+      f.setType(Window.Type.UTILITY);
+      f.setSize(0, 0);
+      f.setLocation(-10000, -10000);
+      ownerFrame = f;
+    }
+    return ownerFrame;
   }
 
   /**
@@ -414,14 +453,19 @@ public class TrayService {
     }
   }
 
-  /** 数据指纹：只有它变了才重建面板内容。 */
-  private static String signature(long[] totals, List<ProviderKey> keys, int modelCount, int availableCount) {
+  /** 数据指纹：只有它变了才重建面板内容（额度也参与，刷到新余额会自然出现在面板上）。 */
+  private String signature(long[] totals, List<ProviderKey> keys, int modelCount, int availableCount) {
     StringBuilder sb = new StringBuilder(64);
     sb.append(totals[0]).append('/').append(totals[1]).append('/').append(totals[2]).append('/')
         .append(totals[3]).append('|').append(modelCount).append('/').append(availableCount).append('|');
     for (ProviderKey k : keys) {
       sb.append(k.providerId()).append(':').append(k.name()).append(':').append(k.health()).append(':')
-          .append(k.failStreak()).append(':').append(k.disabledUntil()).append(';');
+          .append(k.failStreak()).append(':').append(k.disabledUntil()).append(':');
+      UpstreamQuotaService.Quota q = quotas.cached(k.id());
+      if (q != null) {
+        sb.append(q.remainingUsd()).append('/').append(q.totalUsd());
+      }
+      sb.append(';');
     }
     return sb.toString();
   }
@@ -442,7 +486,7 @@ public class TrayService {
     return box;
   }
 
-  /** 一行 Key：状态点 + provider/名字，右侧是健康状态文字。 */
+  /** 一行 Key：状态点 + provider/名字 + 余额，右侧是健康状态文字。 */
   private JComponent keyRow(ProviderKey k) {
     JPanel row = transparent(new BorderLayout(8, 0));
     Color color = stateColor(k);
@@ -451,12 +495,25 @@ public class TrayService {
     JPanel text = transparent(null);
     text.setLayout(new BoxLayout(text, BoxLayout.Y_AXIS));
     text.add(label(k.providerId() + " / " + k.name(), 12, INK, Font.PLAIN));
-    text.add(label(k.hint(), 11, MUTED, Font.PLAIN));
+    text.add(label(quotaHintLine(k), 11, MUTED, Font.PLAIN));
     left.add(text, BorderLayout.CENTER);
     row.add(left, BorderLayout.CENTER);
     JLabel state = label(stateText(k), 11, color, Font.PLAIN);
     row.add(state, BorderLayout.EAST);
     return row;
+  }
+
+  /** Key 的第二行：提示 + 剩余额度（new-api 系 billing 接口给的）。 */
+  private String quotaHintLine(ProviderKey k) {
+    UpstreamQuotaService.Quota q = quotas.cached(k.id());
+    if (q == null) return k.hint();
+    if (q.remainingUsd() != null) {
+      return k.hint() + " · 剩 $" + String.format("%.2f", q.remainingUsd());
+    }
+    if (q.totalUsd() != null) {
+      return k.hint() + " · 总 $" + String.format("%.2f", q.totalUsd());
+    }
+    return k.hint();
   }
 
   private String stateText(ProviderKey k) {
