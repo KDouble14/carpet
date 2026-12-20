@@ -25,10 +25,11 @@ import tools.jackson.databind.JsonNode;
  *
  * <p>走的是 OpenAI 兼容的 billing 两个接口（中转站普遍实现了它们）：
  * <ul>
- *   <li>{@code GET /dashboard/billing/subscription} → {@code hard_limit_usd}：
- *       one-api / new-api 系里它就是**剩余额度**（美元）</li>
+ *   <li>{@code GET /dashboard/billing/subscription} → {@code hard_limit_usd}：**总额度**（美元）。
+ *       实测 new-api：它是总额度而不是剩余——剩余要自己减</li>
  *   <li>{@code GET /dashboard/billing/usage?start_date=&end_date=} → {@code total_usage}：
  *       窗口内**已用**（OpenAI 惯例是美分，除 100）</li>
+ *   <li>剩余 = 总额度 − 已用</li>
  * </ul>
  *
  * <p>结果存内存缓存（{@code keyId → Quota}），两处消费：管理台的 Key 列表 + 手动刷新。
@@ -39,8 +40,8 @@ import tools.jackson.databind.JsonNode;
 public class UpstreamQuotaService {
   private static final Logger log = LoggerFactory.getLogger(UpstreamQuotaService.class);
 
-  /** null remaining = 中转站不支持 / 查询失败。 */
-  public record Quota(Double remainingUsd, Double usedUsd, long checkedAt, String error) {}
+  /** null 字段 = 拿不到。remaining = total - used；used 拿不到时 remaining 也算不了。 */
+  public record Quota(Double totalUsd, Double usedUsd, Double remainingUsd, long checkedAt, String error) {}
 
   private final HttpClient http = HttpClient.newBuilder()
       .version(HttpClient.Version.HTTP_1_1)
@@ -94,35 +95,38 @@ public class UpstreamQuotaService {
     String base = p.baseUrl().trim();
     while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
 
-    Double remaining = null;
+    Double total = null;
     Double used = null;
     String error = null;
 
     // subscription：一次请求就够判断「支不支持」
     SubResult sub = getJson(base + "/dashboard/billing/subscription", secret);
     if (sub.status() == 200 && sub.body() != null) {
-      remaining = firstPositive(sub.body(), "hard_limit_usd", "system_hard_limit_usd", "soft_limit_usd");
-      if (remaining == null) error = "billing 响应里没有 hard_limit_usd";
+      total = firstPositive(sub.body(), "hard_limit_usd", "system_hard_limit_usd", "soft_limit_usd");
+      if (total == null) error = "billing 响应里没有 hard_limit_usd";
     } else {
       error = "中转站不支持 billing 接口（HTTP " + sub.status() + "）";
     }
 
-    // usage：可选，失败不影响 remaining 的展示
-    if (remaining != null) {
+    // usage：拿「已用」——剩余必须用它减出来
+    if (total != null) {
       LocalDate end = LocalDate.now();
       LocalDate start = end.minusDays(30);
       String usageUrl = base + "/dashboard/billing/usage?start_date=" + start + "&end_date=" + end;
       SubResult usage = getJson(usageUrl, secret);
       if (usage.status() == 200 && usage.body() != null) {
-        JsonNode total = usage.body().get("total_usage");
-        if (total != null && total.isNumber()) {
+        JsonNode totalUsage = usage.body().get("total_usage");
+        if (totalUsage != null && totalUsage.isNumber()) {
           // OpenAI 惯例：total_usage 是美分
-          used = total.asDouble() / 100.0;
+          used = totalUsage.asDouble() / 100.0;
         }
       }
     }
 
-    return new Quota(remaining, used, System.currentTimeMillis(), error);
+    // 剩余 = 总额度 − 已用（实测：hard_limit_usd 是总额度，不是剩余）
+    Double remaining = total != null && used != null ? total - used : null;
+
+    return new Quota(total, used, remaining, System.currentTimeMillis(), error);
   }
 
   private record SubResult(int status, JsonNode body) {}

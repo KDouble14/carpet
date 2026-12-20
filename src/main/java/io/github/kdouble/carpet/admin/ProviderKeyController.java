@@ -33,12 +33,14 @@ public class ProviderKeyController {
   /** 永远不包含密文与指纹。额度字段来自内存缓存（null = 中转站不支持或还没刷到）。 */
   public record KeyView(String id, String providerId, String name, String hint, int weight, int priority,
                         String health, int failStreak, Long disabledUntil, String disabledReason, Long lastUsedAt,
-                        Double quotaRemainingUsd, Double quotaUsedUsd, Long quotaCheckedAt, String quotaError) {
+                        Double quotaTotalUsd, Double quotaUsedUsd, Double quotaRemainingUsd, Long quotaCheckedAt,
+                        String quotaError) {
     static KeyView of(ProviderKey k, UpstreamQuotaService.Quota q) {
       return new KeyView(k.id(), k.providerId(), k.name(), k.hint(), k.weight(), k.priority(), k.health(),
           k.failStreak(), k.disabledUntil(), k.disabledReason(), k.lastUsedAt(),
-          q == null ? null : q.remainingUsd(), q == null ? null : q.usedUsd(),
-          q == null ? null : q.checkedAt(), q == null ? null : q.error());
+          q == null ? null : q.totalUsd(), q == null ? null : q.usedUsd(),
+          q == null ? null : q.remainingUsd(), q == null ? null : q.checkedAt(),
+          q == null ? null : q.error());
     }
   }
 

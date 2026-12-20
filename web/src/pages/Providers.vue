@@ -272,6 +272,8 @@ async function refreshQuota(providerId, key) {
     Object.assign(key, updated);
     if (updated.quotaRemainingUsd != null) {
       toast(`额度已刷新：剩 $${updated.quotaRemainingUsd.toFixed(2)}`);
+    } else if (updated.quotaTotalUsd != null) {
+      toast(`总额度 $${updated.quotaTotalUsd.toFixed(2)}（已用查不到）`);
     } else {
       toast(updated.quotaError || '中转站不支持额度查询', 'error');
     }
@@ -418,6 +420,10 @@ onMounted(load);
                       30天用 ${{ k.quotaUsedUsd != null ? k.quotaUsedUsd.toFixed(2) : '—' }}
                       · {{ formatRelativeTime(k.quotaCheckedAt) }}
                     </div>
+                  </template>
+                  <template v-else-if="k.quotaTotalUsd != null">
+                    <div class="quota-value">总 ${{ k.quotaTotalUsd.toFixed(2) }}</div>
+                    <div class="hint">已用查不到 · {{ formatRelativeTime(k.quotaCheckedAt) }}</div>
                   </template>
                   <div v-else-if="k.quotaError" class="hint" :title="k.quotaError">不支持</div>
                   <div v-else class="hint">—</div>
