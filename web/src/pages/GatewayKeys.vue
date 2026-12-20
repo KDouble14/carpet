@@ -335,7 +335,7 @@ onMounted(() => {
         <div>
           <div class="card-title">已发出的 Key</div>
           <div class="card-sub">
-            本机调用不需要 Key；给局域网的人用才需要。允许模型与日限额当前仅登记，网关侧尚未按日强制。
+            本机调用不需要 Key；给局域网的人用才需要。允许模型已强制；日 token / 日花费限额超了会直接 429（按本地时区零点重置）。
           </div>
         </div>
       </div>

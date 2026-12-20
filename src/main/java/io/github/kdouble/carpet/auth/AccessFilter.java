@@ -30,9 +30,11 @@ public class AccessFilter extends OncePerRequestFilter {
   public static final String ATTR_TRACE = "carpet.traceId";
 
   private final GatewayKeyRepository gatewayKeys;
+  private final QuotaGuard quotas;
 
-  public AccessFilter(GatewayKeyRepository gatewayKeys) {
+  public AccessFilter(GatewayKeyRepository gatewayKeys, QuotaGuard quotas) {
     this.gatewayKeys = gatewayKeys;
+    this.quotas = quotas;
   }
 
   @Override
@@ -75,6 +77,14 @@ public class AccessFilter extends OncePerRequestFilter {
               "Missing API key. Remote callers must send 'Authorization: Bearer cp_...' or 'x-api-key: cp_...'.");
           return;
         }
+        // 日限额（P5）：超了就直接 429，不打上游。本机（无 Key）不检查。
+        if (key != null) {
+          QuotaGuard.Verdict verdict = quotas.check(key).orElse(null);
+          if (verdict != null) {
+            rejectQuota(res, key, verdict);
+            return;
+          }
+        }
         req.setAttribute(ATTR_ACCESS, new AccessContext(loopback, key));
       }
 
@@ -103,5 +113,15 @@ public class AccessFilter extends OncePerRequestFilter {
     res.setStatus(status);
     res.setContentType("application/json;charset=UTF-8");
     res.getWriter().write(Json.write(ApiError.of("invalid_request_error", code, message)));
+  }
+
+  /** 限额拒绝：429 + OpenAI 风格的报错体（type 用 rate_limit_error，客户端好分类）。 */
+  private static void rejectQuota(HttpServletResponse res, GatewayKey key, QuotaGuard.Verdict v) throws IOException {
+    res.setStatus(429);
+    res.setContentType("application/json;charset=UTF-8");
+    String detail = "daily_token_limit_exceeded".equals(v.kind())
+        ? String.format("Key「%s」今日 token 已用 %d / 上限 %d，明天零点（本地时区）重置。", key.name(), v.usedTokens(), v.tokenLimit())
+        : String.format("Key「%s」今日花费已用 $%.4f / 上限 $%.4f，明天零点（本地时区）重置。", key.name(), v.usedCost(), v.costLimit());
+    res.getWriter().write(Json.write(ApiError.of("rate_limit_error", v.kind(), detail)));
   }
 }

@@ -32,6 +32,9 @@ public class RequestLogRepository {
   public record Totals(long requests, long promptTokens, long completionTokens, long totalTokens, double cost,
                        long estimatedRequests, long failedRequests, long abortedRequests) {}
 
+  /** 某个网关 Key 自某个时刻起的用量（限额检查用，只要 token 和钱）。 */
+  public record SubjectUsage(long totalTokens, double cost) {}
+
   /** 按某个维度聚合的一行（模型 / provider / Key 共用）。 */
   public record Bucket(String name, String hint, long requests, long totalTokens, double cost) {}
 
@@ -46,6 +49,16 @@ public class RequestLogRepository {
   public void insertBatch(List<RequestLogRow> rows) {
     if (rows == null || rows.isEmpty()) return;
     jdbc.batchUpdate(INSERT, rows, rows.size(), (ps, r) -> bind(ps, r));
+  }
+
+  /** 某个 subject（网关 Key id 或 "local"）自 from 起的 token / 花费合计——限额闸门用。 */
+  public SubjectUsage usageSince(String subject, long from) {
+    return jdbc.query("""
+        SELECT COALESCE(SUM(total_tokens), 0) AS total_tokens, COALESCE(SUM(cost), 0) AS cost
+          FROM request_log WHERE subject = ? AND ts >= ?
+        """, (rs, i) -> new SubjectUsage(rs.getLong("total_tokens"), rs.getDouble("cost")), subject, from)
+        .stream().findFirst()
+        .orElse(new SubjectUsage(0, 0));
   }
 
   public Totals totals(long from, long to) {
