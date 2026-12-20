@@ -104,6 +104,10 @@ export const updateProviderKey = (id, body) =>
 export const deleteProviderKey = (id) =>
   request(`/api/admin/provider-keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
+/** 立刻去中转站刷这把 Key 的额度（billing 接口）。 */
+export const refreshProviderKeyQuota = (id) =>
+  request(`/api/admin/provider-keys/${encodeURIComponent(id)}/refresh-quota`, { method: 'POST' });
+
 /* ---------- Models（模型、能力位、单价） ---------- */
 
 export const listModels = (providerId) =>

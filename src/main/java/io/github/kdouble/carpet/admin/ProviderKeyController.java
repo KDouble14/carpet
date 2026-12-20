@@ -30,30 +30,44 @@ public class ProviderKeyController {
 
   public record KeyIn(String providerId, String name, String secret, Integer weight, Integer priority, String health) {}
 
-  /** 永远不包含密文与指纹。 */
+  /** 永远不包含密文与指纹。额度字段来自内存缓存（null = 中转站不支持或还没刷到）。 */
   public record KeyView(String id, String providerId, String name, String hint, int weight, int priority,
-                        String health, int failStreak, Long disabledUntil, String disabledReason, Long lastUsedAt) {
-    static KeyView of(ProviderKey k) {
+                        String health, int failStreak, Long disabledUntil, String disabledReason, Long lastUsedAt,
+                        Double quotaRemainingUsd, Double quotaUsedUsd, Long quotaCheckedAt, String quotaError) {
+    static KeyView of(ProviderKey k, UpstreamQuotaService.Quota q) {
       return new KeyView(k.id(), k.providerId(), k.name(), k.hint(), k.weight(), k.priority(), k.health(),
-          k.failStreak(), k.disabledUntil(), k.disabledReason(), k.lastUsedAt());
+          k.failStreak(), k.disabledUntil(), k.disabledReason(), k.lastUsedAt(),
+          q == null ? null : q.remainingUsd(), q == null ? null : q.usedUsd(),
+          q == null ? null : q.checkedAt(), q == null ? null : q.error());
     }
   }
 
   private final ProviderKeyRepository keys;
   private final ProviderRepository providers;
   private final CryptoService crypto;
+  private final UpstreamQuotaService quotas;
 
-  public ProviderKeyController(ProviderKeyRepository keys, ProviderRepository providers, CryptoService crypto) {
+  public ProviderKeyController(ProviderKeyRepository keys, ProviderRepository providers, CryptoService crypto,
+      UpstreamQuotaService quotas) {
     this.keys = keys;
     this.providers = providers;
     this.crypto = crypto;
+    this.quotas = quotas;
   }
 
   @GetMapping
   public List<KeyView> list(@RequestParam(required = false) String providerId) {
     List<ProviderKey> rows = providerId == null || providerId.isBlank()
         ? keys.findAll() : keys.findByProvider(providerId);
-    return rows.stream().map(KeyView::of).toList();
+    return rows.stream().map(k -> KeyView.of(k, quotas.cached(k.id()))).toList();
+  }
+
+  /** 立刻去中转站刷这把 Key 的额度（手动按钮）。后台每 5 分钟也会自动刷一轮。 */
+  @PostMapping("/{id}/refresh-quota")
+  public KeyView refreshQuota(@PathVariable String id) {
+    ProviderKey k = keys.find(id)
+        .orElseThrow(() -> ApiException.notFound("key_not_found", "provider key '" + id + "' does not exist"));
+    return KeyView.of(k, quotas.refresh(id));
   }
 
   @PostMapping
@@ -74,7 +88,7 @@ public class ProviderKeyController {
         Admin.firstNonNull(in.weight(), 1), Admin.firstNonNull(in.priority(), 0),
         healthOrDefault(in.health(), ProviderKey.HEALTHY), 0, null, null, null, now, now);
     keys.insert(k);
-    return ResponseEntity.status(HttpStatus.CREATED).body(KeyView.of(k));
+    return ResponseEntity.status(HttpStatus.CREATED).body(KeyView.of(k, null));
   }
 
   @PutMapping("/{id}")
@@ -106,7 +120,7 @@ public class ProviderKeyController {
         old.failStreak(), old.disabledUntil(), old.disabledReason(), old.lastUsedAt(),
         old.createdAt(), Admin.now());
     keys.update(k);
-    return KeyView.of(k);
+    return KeyView.of(k, quotas.cached(id));
   }
 
   @DeleteMapping("/{id}")

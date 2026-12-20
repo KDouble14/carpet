@@ -12,6 +12,7 @@ import {
   deleteProviderKey,
   listProviderKeys,
   listProviders,
+  refreshProviderKeyQuota,
   updateProvider,
   updateProviderKey,
 } from '../api.js';
@@ -25,6 +26,7 @@ import {
 const providers = ref([]);
 const loading = ref(false);
 const error = ref('');
+const refreshingQuota = ref('');
 
 // providerId -> 该 Provider 的上游 Key。用普通 reactive 对象，模板里直接下标取值
 const keysByProvider = reactive({});
@@ -261,6 +263,25 @@ async function restoreKey(providerId, key) {
   }
 }
 
+/** 手动刷新一把 Key 的额度（后台每 5 分钟也会自动刷一轮）。 */
+async function refreshQuota(providerId, key) {
+  refreshingQuota.value = key.id;
+  try {
+    const updated = await refreshProviderKeyQuota(key.id);
+    // 就地更新这一行，别整表重载（闪）
+    Object.assign(key, updated);
+    if (updated.quotaRemainingUsd != null) {
+      toast(`额度已刷新：剩 $${updated.quotaRemainingUsd.toFixed(2)}`);
+    } else {
+      toast(updated.quotaError || '中转站不支持额度查询', 'error');
+    }
+  } catch (e) {
+    toastError(e);
+  } finally {
+    refreshingQuota.value = '';
+  }
+}
+
 async function removeKey(providerId, key) {
   const ok = await confirmAction({
     title: '删除上游 Key',
@@ -372,6 +393,7 @@ onMounted(load);
               <tr>
                 <th>名称</th>
                 <th>Key 提示</th>
+                <th>额度</th>
                 <th>健康</th>
                 <th class="num">权重</th>
                 <th class="num">优先级</th>
@@ -389,6 +411,18 @@ onMounted(load);
                 </td>
                 <td class="mono">{{ k.hint }}</td>
                 <td>
+                  <div v-if="refreshingQuota === k.id" class="hint">查询中…</div>
+                  <template v-else-if="k.quotaRemainingUsd != null">
+                    <div class="quota-value">剩 ${{ k.quotaRemainingUsd.toFixed(2) }}</div>
+                    <div class="hint">
+                      30天用 ${{ k.quotaUsedUsd != null ? k.quotaUsedUsd.toFixed(2) : '—' }}
+                      · {{ formatRelativeTime(k.quotaCheckedAt) }}
+                    </div>
+                  </template>
+                  <div v-else-if="k.quotaError" class="hint" :title="k.quotaError">不支持</div>
+                  <div v-else class="hint">—</div>
+                </td>
+                <td>
                   <Badge :tone="healthTone(k.health)">{{ healthLabel(k.health) }}</Badge>
                   <div v-if="k.disabledReason" class="hint">{{ k.disabledReason }}</div>
                 </td>
@@ -398,6 +432,15 @@ onMounted(load);
                 <td>{{ cooldownText(k) }}</td>
                 <td>{{ formatRelativeTime(k.lastUsedAt) }}</td>
                 <td class="actions">
+                  <button
+                    class="btn btn-sm"
+                    type="button"
+                    :disabled="refreshingQuota === k.id"
+                    title="立刻去中转站查这把 Key 的额度（平时每 5 分钟自动刷）"
+                    @click="refreshQuota(p.id, k)"
+                  >
+                    刷额度
+                  </button>
                   <button
                     v-if="k.health !== 'HEALTHY'"
                     class="btn btn-sm"
@@ -548,6 +591,13 @@ onMounted(load);
 </template>
 
 <style scoped>
+/* 额度列：数值 + 说明 */
+.quota-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cp-text-1);
+}
+
 .provider-head {
   display: flex;
   align-items: flex-start;
